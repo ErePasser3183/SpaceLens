@@ -26,7 +26,6 @@ public partial class App : Application
             Shutdown(e.Args.Length == 1 ? SpaceLens.Tasks.MemoryOptimizer.RunHelper() : 87);
             return;
         }
-        ThemeManager.Initialize();
         DispatcherUnhandledException += (_, args) =>
         {
             // Only recover expected shell / clipboard / I/O failures; don't silently hide programming faults.
@@ -45,6 +44,9 @@ public partial class App : Application
         bool startupVerify = e.Args.Length > 1 && e.Args[0] == "--verify-startup";
         bool deletionVerify = e.Args.Length > 1 && e.Args[0] == "--verify-deletion";
         bool verification = verify || renderVerify || menuVerify || interactionVerify || inputVerify || taskVerify || startupVerify || deletionVerify;
+        string? appearancePath = !verification ? AppearancePreferences.DefaultPath
+            : menuVerify || startupVerify ? Path.Combine(e.Args[1], "appearance.json") : null;
+        ThemeManager.Initialize(appearancePath);
         if (!verification)
         {
             Updates = new(new SpaceLens.Updates.ReleaseUpdater(), new(SpaceLens.Updates.UpdateSettings.DefaultPath));

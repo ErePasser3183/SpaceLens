@@ -1,24 +1,32 @@
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
-using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
 namespace SpaceLens.App;
 
 public enum AppThemeMode { System, Light, Dark }
+public enum AppStyle { Monochrome, Blue, Violet }
 
 public static class ThemeManager
 {
-    public static AppThemeMode Mode { get; private set; } = AppThemeMode.System;
+    public static AppThemeMode Mode => preferences.Mode;
+    public static AppStyle Style => preferences.Style;
     public static bool IsDark { get; private set; }
     public static event Action? Changed;
     private static bool initialized;
-    private static bool applied;
-    public static void Initialize()
+    private static string? preferencesPath;
+    private static AppearancePreferences preferences = new();
+    private static (AppStyle Style, bool Dark)? applied;
+    private static ResourceDictionary? paletteOverride;
+
+    public static void Initialize(string? path)
     {
         if (initialized) return;
         initialized = true;
+        preferencesPath = path;
+        preferences = AppearancePreferences.Load(path);
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
         Application.Current.Exit += (_, _) => SystemEvents.UserPreferenceChanged -= OnPreferenceChanged;
         Apply();
@@ -27,7 +35,17 @@ public static class ThemeManager
     {
         if (Mode == AppThemeMode.System) Application.Current.Dispatcher.BeginInvoke(Apply);
     }
-    public static void SetMode(AppThemeMode mode) { Mode = mode; Apply(); }
+    public static void SetMode(AppThemeMode mode) => SetAppearance(preferences with { Mode = mode });
+    public static void SetStyle(AppStyle style) => SetAppearance(preferences with { Style = style });
+
+    private static void SetAppearance(AppearancePreferences next)
+    {
+        if (next == preferences) return;
+        if (preferencesPath is { } path) next.Save(path);
+        preferences = next;
+        Apply();
+    }
+
     public static bool ReadSystemDark()
     {
         try { return Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) is int value && value == 0; }
@@ -35,22 +53,47 @@ public static class ThemeManager
     }
     public static void Apply()
     {
-        bool nextDark = Mode == AppThemeMode.Dark || Mode == AppThemeMode.System && ReadSystemDark();
-        if (applied && nextDark == IsDark) return;
-        IsDark = nextDark; applied = true;
-        string[] keys = ["WindowBg", "Surface", "SurfaceAlt", "Ink", "Muted", "Line", "Hover", "Selected", "Accent", "AccentText", "Track"];
-        string[] light = ["#F3F5F7", "#FFFFFF", "#F7F8FA", "#29333F", "#7A8695", "#E0E5EB", "#F0F4F7", "#E3EEF7", "#427DA6", "#FFFFFF", "#E5EBF0"];
-        string[] dark = ["#17181D", "#23252B", "#292B32", "#E4E6EB", "#9C9FA9", "#383B44", "#30343D", "#30465C", "#62A5DC", "#142334", "#35404F"];
-        for (int i = 0; i < keys.Length; i++)
+        var next = (Style: Style, Dark: Mode == AppThemeMode.Dark || Mode == AppThemeMode.System && ReadSystemDark());
+        if (applied is { } previous && previous == next) return;
+        string tone = next.Dark ? "Dark" : "Light";
+        string? paletteName = next.Style switch
         {
-            var brush = new SolidColorBrush((Color)ColorConverter.ConvertFromString((IsDark ? dark : light)[i]));
-            brush.Freeze(); Application.Current.Resources[keys[i]] = brush;
+            AppStyle.Blue => "Blue" + tone,
+            AppStyle.Violet => "Violet" + tone,
+            _ => next.Dark ? "Dark" : null // The base dictionary is the light monochrome palette.
+        };
+        var replacement = paletteName is null ? null : new ResourceDictionary { Source = AssetUri($"Themes/{paletteName}.xaml") };
+        var resources = Application.Current.Resources;
+        var palettes = resources.MergedDictionaries;
+        if (paletteOverride is null)
+        {
+            if (replacement is not null) palettes.Add(replacement);
         }
+        else if (replacement is null) palettes.Remove(paletteOverride);
+        else palettes[palettes.IndexOf(paletteOverride)] = replacement;
+        paletteOverride = replacement;
+
+        if (applied?.Style != next.Style)
+        {
+            string file = next.Style switch
+            {
+                AppStyle.Blue => "SpaceLens.Blue.ico",
+                AppStyle.Violet => "SpaceLens.Violet.ico",
+                _ => "SpaceLens.ico"
+            };
+            var icon = BitmapFrame.Create(AssetUri("Assets/" + file), BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            icon.Freeze();
+            resources["AppIcon"] = icon;
+        }
+
+        IsDark = next.Dark;
+        applied = next;
         foreach (Window window in Application.Current.Windows) ApplyTitleBar(window);
         Changed?.Invoke();
     }
     public static void Attach(Window window)
     {
+        window.SetResourceReference(Window.IconProperty, "AppIcon");
         void Setup()
         {
             ApplyTitleBar(window);
@@ -64,6 +107,7 @@ public static class ThemeManager
         if (new WindowInteropHelper(window).Handle != 0) Setup();
         else window.SourceInitialized += (_, _) => Setup();
     }
+    private static Uri AssetUri(string path) => new("pack://application:,,,/" + path);
     private static void ApplyTitleBar(Window window)
     {
         nint handle = new WindowInteropHelper(window).Handle;

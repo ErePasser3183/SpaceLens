@@ -1,3 +1,4 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -13,8 +14,12 @@ public partial class MainWindow
     private ContextMenu BuildSettingsMenu(FrameworkElement target)
     {
         var menu = new ContextMenu { PlacementTarget = target, Placement = PlacementMode.Bottom };
+        AddSection("风格");
+        AddChoices([(AppStyle.Monochrome, "黑白"), (AppStyle.Blue, "冷蓝"), (AppStyle.Violet, "雾紫")],
+            () => ThemeManager.Style, ThemeManager.SetStyle);
         AddSection("主题");
-        AddThemeSettings(menu);
+        AddChoices([(AppThemeMode.System, "跟随系统"), (AppThemeMode.Light, "浅色"), (AppThemeMode.Dark, "深色")],
+            () => ThemeManager.Mode, ThemeManager.SetMode);
         if (!taskMode) { AddSection("磁盘"); AddDiskSettings(menu); }
         AddSection("更新");
         var updates = ((App)Application.Current).Updates;
@@ -28,7 +33,7 @@ public partial class MainWindow
                 updates.SetAutomatic(automatic.IsChecked);
                 if (automatic.IsChecked) await updates.CheckAsync();
             }
-            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { automatic.IsChecked = updates.Automatic; ShowText("更新设置", "无法保存设置：" + ex.Message); }
         };
         menu.Items.Add(automatic);
@@ -56,6 +61,27 @@ public partial class MainWindow
             var heading = new MenuItem { Header = title, IsEnabled = false, FontSize = 11, Padding = new Thickness(9, 4, 9, 2) };
             heading.SetResourceReference(ForegroundProperty, "Muted");
             menu.Items.Add(heading);
+        }
+
+        void AddChoices<T>((T Value, string Label)[] choices, Func<T> current, Action<T> select) where T : Enum
+        {
+            var group = new List<(T Value, MenuItem Item)>();
+            foreach (var (value, label) in choices)
+            {
+                var item = new MenuItem { Header = label, IsCheckable = true, StaysOpenOnClick = true, IsChecked = value.Equals(current()) };
+                group.Add((value, item));
+                item.Click += (_, _) =>
+                {
+                    try { select(value); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        menu.IsOpen = false;
+                        ShowText("外观设置", "无法保存设置：" + ex.Message);
+                    }
+                    foreach (var (option, entry) in group) entry.IsChecked = option.Equals(current());
+                };
+                menu.Items.Add(item);
+            }
         }
     }
 }

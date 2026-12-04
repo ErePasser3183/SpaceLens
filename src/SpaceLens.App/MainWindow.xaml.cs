@@ -311,14 +311,6 @@ public partial class MainWindow : Window
         ThemeManager.Attach(window); window.Show();
     }
     private void OnThemeChanged() { Map.SetDark(ThemeManager.IsDark); TaskView.SetDark(ThemeManager.IsDark); }
-    private void AddThemeSettings(ContextMenu menu)
-    {
-        foreach (var (label, mode) in new[] { ("跟随系统", AppThemeMode.System), ("浅色", AppThemeMode.Light), ("深色", AppThemeMode.Dark) })
-        {
-            var item = new MenuItem { Header = label, IsCheckable = true, IsChecked = ThemeManager.Mode == mode };
-            item.Click += (_, _) => ThemeManager.SetMode(mode); menu.Items.Add(item);
-        }
-    }
     private void SetListVisible(bool show)
     {
         listVisible = show; ListColumn.Width = new GridLength(show ? 380 : 0); ListDividerColumn.Width = new GridLength(show ? 6 : 0);
@@ -370,11 +362,10 @@ public partial class MainWindow : Window
     private void MaximizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
     private void CloseClick(object sender, RoutedEventArgs e) => Close();
     private static string ComboText(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
-    private static Brush Hex(string value) => new SolidColorBrush((Color)ColorConverter.ConvertFromString(value));
     private sealed class Row(ViewItem item)
     {
         public int Id => item.Id; public string Name => item.Name; public string RelativePath => item.RelativePath;
         public string Size => DisplayFormat.Size(item.Bytes); public string Icon => item.Directory ? "\uE8B7" : "\uE8A5";
-        public Brush Color => Hex(item.Directory ? "#B39B60" : "#849BAD");
+        public bool IsDirectory => item.Directory;
     }
 }

@@ -122,7 +122,7 @@ internal sealed class InstallWindow : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(248, 249, 251);
+        BackColor = Color.FromArgb(245, 245, 245);
         Controls.Add(new Label { Text = "SpaceLens", Font = new Font(Font.FontFamily, 22, FontStyle.Bold), AutoSize = true, Location = new Point(26, 22) });
         Controls.Add(new Label { Text = "选择安装位置", AutoSize = true, Location = new Point(28, 86) });
         Destination.SetBounds(30, 116, 452, 30);
@@ -145,7 +145,7 @@ internal sealed class InstallWindow : Form
         launch.SetBounds(30, 254, 270, 30);
         Install.Text = "安装";
         Install.SetBounds(374, 250, 102, 38);
-        Install.BackColor = Color.FromArgb(48, 112, 175);
+        Install.BackColor = Color.FromArgb(35, 35, 35);
         Install.ForeColor = Color.White;
         Install.FlatStyle = FlatStyle.Flat;
         Install.Click += async (_, _) => await InstallClickedAsync();

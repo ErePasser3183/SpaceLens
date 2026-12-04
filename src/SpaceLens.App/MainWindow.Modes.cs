@@ -17,6 +17,8 @@ public partial class MainWindow
         TaskView.SetActive(tasks && WindowState != WindowState.Minimized);
         DiskModeButton.SetResourceReference(BackgroundProperty, tasks ? "WindowBg" : "Selected");
         TaskModeButton.SetResourceReference(BackgroundProperty, tasks ? "Selected" : "WindowBg");
+        DiskModeButton.SetResourceReference(ForegroundProperty, tasks ? "Muted" : "SelectedInk");
+        TaskModeButton.SetResourceReference(ForegroundProperty, tasks ? "SelectedInk" : "Muted");
         Title = "SpaceLens";
     }
 }

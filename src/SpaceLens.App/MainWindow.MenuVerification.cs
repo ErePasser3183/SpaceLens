@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 
 namespace SpaceLens.App;
 
@@ -79,6 +80,7 @@ public partial class MainWindow
                 failures.Add("Task settings list toggle failed");
             UpdateLayout(); SaveVisual((FrameworkElement)Content, "toolbar-tasks.png");
             taskMenu.IsOpen = true; await Task.Delay(150); taskMenu.UpdateLayout();
+            await VerifyAppearanceAsync(taskMenu);
             SaveVisual(taskMenu, "settings-tasks.png"); taskMenu.IsOpen = false;
             SetTaskMode(false);
             void SaveVisual(FrameworkElement element, string name)
@@ -89,9 +91,54 @@ public partial class MainWindow
                 using var stream = File.Create(Path.Combine(directory, name)); png.Save(stream);
             }
             if (failures.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, failures));
-            File.WriteAllText(Path.Combine(directory, "menu-passed.txt"), "Settings menus, theme actions, help, list toggles and toolbar layout at 1440/1000 passed.");
+            File.WriteAllText(Path.Combine(directory, "menu-passed.txt"), "Settings menus, all six style/theme combinations, window icon switching, saved appearance, help, list toggles and toolbar layout at 1440/1000 passed.");
         }
         catch (Exception ex) { File.WriteAllText(Path.Combine(directory, "menu-failure.txt"), ex.ToString()); }
         finally { menu.IsOpen = false; Close(); }
+
+        async Task VerifyAppearanceAsync(ContextMenu settings)
+        {
+            var presets = new[]
+            {
+                (AppStyle.Monochrome, "黑白", "#F5F5F5", "#161616", "#171717"),
+                (AppStyle.Blue, "冷蓝", "#F4F6FA", "#141A24", "#2856D1"),
+                (AppStyle.Violet, "雾紫", "#F7F5FA", "#1A1721", "#66429F")
+            };
+            var entries = settings.Items.OfType<MenuItem>().Where(item => presets.Any(p => Equals(p.Item2, item.Header))).ToArray();
+            if (entries.Length != presets.Length) throw new InvalidOperationException("Task settings are missing appearance presets.");
+            foreach (var (style, label, light, dark, iconColor) in presets)
+            {
+                AppThemeMode previousMode = ThemeManager.Mode;
+                var entry = entries.Single(item => Equals(item.Header, label));
+                entry.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                if (ThemeManager.Style != style || ThemeManager.Mode != previousMode || !entry.IsChecked || entries.Count(item => item.IsChecked) != 1)
+                    failures.Add($"{label}: choosing a style changed the theme or did not select a single menu item");
+                var firstIcon = Icon;
+                foreach (var (mode, themeLabel, expected) in new[] { (AppThemeMode.Light, "浅色", light), (AppThemeMode.Dark, "深色", dark) })
+                {
+                    var themeItem = settings.Items.OfType<MenuItem>().Single(item => Equals(item.Header, themeLabel));
+                    themeItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                    await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+                    if (ThemeManager.Mode != mode || ThemeManager.Style != style || !themeItem.IsChecked || !entry.IsChecked ||
+                        Background is not SolidColorBrush backdrop || backdrop.Color != (Color)ColorConverter.ConvertFromString(expected))
+                        failures.Add($"{label}/{themeLabel}: the running window did not adopt both selections");
+                    if (!ReferenceEquals(firstIcon, Icon) || !HasIconColor(Icon, (Color)ColorConverter.ConvertFromString(iconColor)))
+                        failures.Add($"{label}/{themeLabel}: the window icon does not match the selected style");
+                    if (AppearancePreferences.Load(Path.Combine(directory, "appearance.json")) != new AppearancePreferences(style, mode))
+                        failures.Add($"{label}/{themeLabel}: selections were not saved together");
+                }
+            }
+        }
+
+        static bool HasIconColor(ImageSource? source, Color expected)
+        {
+            if (source is not BitmapSource bitmap) return false;
+            var pixels = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+            byte[] color = new byte[4];
+            // Sample the flat top of the badge, clear of the antialiased edges of the tiles.
+            pixels.CopyPixels(new Int32Rect(bitmap.PixelWidth / 2, bitmap.PixelHeight / 8, 1, 1), color, 4, 0);
+            return color[3] > 240 && Math.Abs(color[2] - expected.R) <= 12 &&
+                Math.Abs(color[1] - expected.G) <= 12 && Math.Abs(color[0] - expected.B) <= 12;
+        }
     }
 }

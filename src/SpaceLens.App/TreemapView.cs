@@ -39,23 +39,23 @@ public sealed class TreemapView : FrameworkElement
     public event Action<int, int>? ExpandRequested;
     public event Action<int, Point>? ContextRequested;
     private static readonly Typeface Typeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
-    private static readonly SolidColorBrush TextBrush = Brush("#29433F"), SubBrush = Brush("#506966");
+    private static readonly SolidColorBrush TextBrush = Brush("#17243B"), SubBrush = Brush("#415475");
     private static readonly Dictionary<string, SolidColorBrush> Palette = new()
     {
-        ["视频"] = Brush("#AFCEE1"), ["音频"] = Brush("#D5C2DF"), ["图片"] = Brush("#E8D3A7"),
-        ["文档"] = Brush("#B8D9D4"), ["程序"] = Brush("#B7D2C6"), ["归档"] = Brush("#DBBFB3"),
-        ["代码"] = Brush("#BAC8E4"), ["其他"] = Brush("#CCD6E2"), ["文件夹"] = Brush("#C3DDD3")
+        ["视频"] = Brush("#CFE2FC"), ["音频"] = Brush("#E5DCF9"), ["图片"] = Brush("#F4DDEA"),
+        ["文档"] = Brush("#D5EAF6"), ["程序"] = Brush("#D5DFFF"), ["归档"] = Brush("#EADFF4"),
+        ["代码"] = Brush("#DBE2FA"), ["其他"] = Brush("#DCE4EF")
     };
-    private static readonly SolidColorBrush[] DirectoryPalette = [Brush("#B5D5C7"), Brush("#BFD3E2"), Brush("#D5C9DE"), Brush("#DCD1B5"), Brush("#B8D8D6")];
+    private static readonly SolidColorBrush[] ProcessPalette = [Brush("#CCDFFC"), Brush("#D2E7F5"), Brush("#D9DDF6"), Brush("#E7DDF7"), Brush("#DBE3EF")];
     private static readonly Dictionary<string, SolidColorBrush> DarkPalette = new()
     {
-        ["视频"] = Brush("#345B76"), ["音频"] = Brush("#5A4569"), ["图片"] = Brush("#685A3C"),
-        ["文档"] = Brush("#365B5A"), ["程序"] = Brush("#3D5D50"), ["归档"] = Brush("#655044"),
-        ["代码"] = Brush("#435674"), ["其他"] = Brush("#485668"), ["文件夹"] = Brush("#3E5D53")
+        ["视频"] = Brush("#2C4D78"), ["音频"] = Brush("#483969"), ["图片"] = Brush("#57394F"),
+        ["文档"] = Brush("#2B4A60"), ["程序"] = Brush("#36477A"), ["归档"] = Brush("#4D3C64"),
+        ["代码"] = Brush("#373F66"), ["其他"] = Brush("#37465E")
     };
-    private static readonly SolidColorBrush[] DarkDirectories = [Brush("#3A594E"), Brush("#354F65"), Brush("#53465F"), Brush("#5D543E"), Brush("#365957")];
-    private static readonly SolidColorBrush DarkText = Brush("#E1EAE9"), DarkSub = Brush("#B8CCC7");
-    public void SetDark(bool value) { dark = value; Redraw(); }
+    private static readonly SolidColorBrush[] DarkProcessPalette = [Brush("#2C4D7C"), Brush("#2E526B"), Brush("#3C4674"), Brush("#4D406E"), Brush("#374458")];
+    private static readonly SolidColorBrush DarkText = Brush("#F0F4FF"), DarkSub = Brush("#C2D0E9");
+    public void SetDark(bool value) { if (dark == value) return; dark = value; Redraw(); }
     public TreemapView()
     {
         AddVisualChild(drawing); AddVisualChild(overlay);
@@ -196,17 +196,18 @@ public sealed class TreemapView : FrameworkElement
         using (var dc = group.Open())
         {
         // Subpixel children retain their area in the parent; don't turn them into a dense grid.
-        dc.DrawRectangle(sourceItems.Count > 0 ? Brush(dark ? "#364752" : "#C8D8E3") : Brushes.Transparent, null, new Rect(size));
+        dc.DrawRectangle(sourceItems.Count > 0 ? Brush(dark ? "#29384F" : "#CFDAEB") : Brushes.Transparent, null, new Rect(size));
         var palette = dark ? DarkPalette : Palette;
+        var processPalette = dark ? DarkProcessPalette : ProcessPalette;
         var textBrush = dark ? DarkText : TextBrush;
         var subBrush = dark ? DarkSub : SubBrush;
-        var folder = Brush(dark ? "#364752" : "#C8D8E3");
-        var header = Brush(dark ? "#435561" : "#DDE7EE");
-        var edge = new Pen(Brush(dark ? "#697B87" : "#92A9BA"), 0.65);
+        var folder = Brush(dark ? "#2F3F57" : "#DCE6F5");
+        var header = Brush(dark ? "#3B4D68" : "#E9EFF8");
+        var edge = new Pen(Brush(dark ? "#586D8C" : "#A0B1CB"), 0.6);
         edge.Freeze();
-        var smallEdge = new Pen(Brush(dark ? "#495F6D" : "#B4C7D4"), 0.45);
+        var smallEdge = new Pen(Brush(dark ? "#4A5E7B" : "#B0BFD5"), 0.45);
         smallEdge.Freeze();
-        var directoryEdge = new Pen(Brush(dark ? "#92A6B4" : "#6D899D"), 1.1);
+        var directoryEdge = new Pen(Brush(dark ? "#697E9D" : "#8299B9"), 0.95);
         directoryEdge.Freeze();
         bool CanLabel(string name, double width, double height)
         {
@@ -237,10 +238,11 @@ public sealed class TreemapView : FrameworkElement
                 bool canLabel = CanLabel(item.Name, r.Width, r.Height);
                 if (hideTiny && !canLabel) { hidden++; continue; }
                 uint colorKey = 0;
-                if (item.Category.StartsWith("进程:", StringComparison.Ordinal))
+                bool process = item.Category.StartsWith("进程:", StringComparison.Ordinal);
+                if (process)
                     foreach (char character in item.Category) colorKey = unchecked(colorKey * 31 + character);
-                var fill = item.Category.StartsWith("进程:", StringComparison.Ordinal)
-                    ? (dark ? DarkDirectories : DirectoryPalette)[colorKey % (uint)DirectoryPalette.Length]
+                var fill = process
+                    ? processPalette[colorKey % (uint)processPalette.Length]
                     : item.Directory ? folder : palette.GetValueOrDefault(item.Category, palette["其他"]);
                 dc.DrawRectangle(fill, item.Directory ? directoryEdge : Math.Min(r.Width, r.Height) < 24 ? smallEdge : edge, r);
                 targets.Add((r, item));
@@ -284,7 +286,11 @@ public sealed class TreemapView : FrameworkElement
         using var dc = overlay.RenderOpen();
         foreach (var h in hitTargets)
             if (h.Item.Id >= 0 && (h.Item.Id == selected || h.Item.Id == hover))
-                dc.DrawRectangle(null, new Pen(Brush(dark ? "#8EC7F0" : h.Item.Id == selected ? "#28658F" : "#6F94AF"), h.Item.Id == selected ? 2 : 1), h.Rect);
+            {
+                bool active = h.Item.Id == selected;
+                var color = active ? (dark ? "#A5CAFF" : "#2856D1") : (dark ? "#A3B6D2" : "#5373A4");
+                dc.DrawRectangle(null, new Pen(Brush(color), active ? 2 : 1), h.Rect);
+            }
     }
     private sealed record TextRun(string Text, double Size, Brush Brush, double Dpi, DrawingGroup Drawing, double Width, double Height);
     private sealed class LabelCache
