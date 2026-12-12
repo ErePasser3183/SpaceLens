@@ -18,7 +18,8 @@ public sealed class DiskScanner
         var started = DateTime.UtcNow;
         var clock = Stopwatch.StartNew();
         var nodes = new NodeStore(shareNames: true);
-        nodes.Add(path, -1, 0, 0, NodeFlags.Directory);
+        // A live subtree's root becomes an ordinary sortable directory on import.
+        nodes.Add(path, -1, 0, Directory.GetLastWriteTimeUtc(path).Ticks, NodeFlags.Directory);
         var pending = new ConcurrentQueue<int>();
         pending.Enqueue(0);
         using var signal = new SemaphoreSlim(1);
@@ -152,6 +153,7 @@ public sealed class DiskScanner
         else Task.WaitAll(Enumerable.Range(0, workers).Select(_ => Task.Run(Worker)).ToArray());
         Report(path, true);
         nodes.FinishBuilding();
-        return new ScanResult(nodes, issues.AsReadOnly(), totalIssues, links, control.Token.IsCancellationRequested, clock.Elapsed, started);
+        nodes.Complete = !control.Token.IsCancellationRequested;
+        return new ScanResult(nodes, issues.AsReadOnly(), totalIssues, links, !nodes.Complete, clock.Elapsed, started);
     }
 }

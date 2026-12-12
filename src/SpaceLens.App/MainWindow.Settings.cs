@@ -43,7 +43,8 @@ public partial class MainWindow
         menu.Items.Add(check);
         var state = new MenuItem { Header = updates?.Status ?? "开发验证模式", IsEnabled = false, FontSize = 11 };
         menu.Items.Add(state);
-        menu.Items.Add(new MenuItem { Header = "版本 " + (updates?.Version ?? "1.1.0"), IsEnabled = false, FontSize = 11 });
+        string appVersion = typeof(App).Assembly.GetName().Version!.ToString(3);
+        menu.Items.Add(new MenuItem { Header = "版本 " + (updates?.Available == true ? updates.Version : appVersion), IsEnabled = false, FontSize = 11 });
         if (updates is not null)
         {
             void Refresh() => Dispatcher.InvokeAsync(() => { state.Header = updates.Status; check.IsEnabled = updates.Available && !updates.Busy; });

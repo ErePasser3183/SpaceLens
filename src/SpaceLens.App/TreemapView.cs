@@ -38,6 +38,7 @@ public sealed class TreemapView : FrameworkElement
     public event Action<int>? Entered;
     public event Action<int, int>? ExpandRequested;
     public event Action<int, Point>? ContextRequested;
+    internal Func<MapItem, string?>? Describe { get; set; }
     private static readonly Typeface Typeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.Medium, FontStretches.Normal);
     private static readonly SolidColorBrush TextBrush = Brush("#17243B"), SubBrush = Brush("#415475");
     private static readonly Dictionary<string, SolidColorBrush> Palette = new()
@@ -89,7 +90,7 @@ public sealed class TreemapView : FrameworkElement
     {
         hoverTimer.Stop();
         if (Hit(hoverPoint) is not { } hit || hit.Item.Id != hover || hover < 0) return;
-        hoverTip.Content = hit.Item.DetailText ?? $"{hit.Item.Name}\n{DisplayFormat.Size(hit.Item.Bytes)}";
+        hoverTip.Content = Describe?.Invoke(hit.Item) ?? hit.Item.DetailText ?? $"{hit.Item.Name}\n{DisplayFormat.Size(hit.Item.Bytes)}";
         hoverTip.HorizontalOffset = hoverPoint.X + 12;
         hoverTip.VerticalOffset = hoverPoint.Y + 20;
         hoverTip.IsOpen = true;
@@ -211,7 +212,7 @@ public sealed class TreemapView : FrameworkElement
         directoryEdge.Freeze();
         bool CanLabel(string name, double width, double height)
         {
-            if (name.Length == 0 || width < 4 || height < 9.5) return false;
+            if (name.Length == 0 || width < 10 || height < 10) return false;
             var first = labels.Get(StringInfo.GetNextTextElement(name), LabelSize(width, height), textBrush, dpi);
             return width >= first.Width + 1.3 && height >= first.Height - .5;
         }
@@ -219,6 +220,8 @@ public sealed class TreemapView : FrameworkElement
         {
             if (width <= 0) return;
             var run = labels.Get(text, fontSize, brush, dpi);
+            if (run.Width > width)
+                run = labels.Get(text, fontSize, brush, dpi, Math.Max(1, Math.Floor(width)));
             double offset = center && run.Width <= width ? (width - run.Width) / 2 : 0;
             context.PushClip(new RectangleGeometry(new Rect(x, y, width, Math.Ceiling(run.Height))));
             context.PushTransform(new TranslateTransform(x + offset, y));
@@ -239,9 +242,10 @@ public sealed class TreemapView : FrameworkElement
                 if (hideTiny && !canLabel) { hidden++; continue; }
                 uint colorKey = 0;
                 bool process = item.Category.StartsWith("进程:", StringComparison.Ordinal);
-                if (process)
-                    foreach (char character in item.Category) colorKey = unchecked(colorKey * 31 + character);
-                var fill = process
+                bool growthFolder = !process && item.Directory && item.ValueText?.StartsWith('+') == true;
+                if (process || growthFolder)
+                    foreach (char character in process ? item.Category : item.Name) colorKey = unchecked(colorKey * 31 + character);
+                var fill = process || growthFolder
                     ? processPalette[colorKey % (uint)processPalette.Length]
                     : item.Directory ? folder : palette.GetValueOrDefault(item.Category, palette["其他"]);
                 dc.DrawRectangle(fill, item.Directory ? directoryEdge : Math.Min(r.Width, r.Height) < 24 ? smallEdge : edge, r);
@@ -262,13 +266,21 @@ public sealed class TreemapView : FrameworkElement
                 else if (canLabel)
                 {
                     double fontSize = LabelSize(r.Width, r.Height);
-                    double lineHeight = fontSize * 1.25;
-                    bool twoLines = r.Height >= lineHeight * 2 + 1 && r.Width >= 17;
+                    double lineHeight = fontSize * 1.4;
+                    double valueSize = Math.Min(12, fontSize);
+                    string value = item.ValueText ?? CompactSize(item.Bytes);
+                    bool twoLines = r.Height >= lineHeight * 2 + 1 && r.Width >= 36;
+                    if (twoLines && labels.Get(value, valueSize, subBrush, dpi).Width > r.Width - 3)
+                    {
+                        int split = value.IndexOf(" · ", StringComparison.Ordinal);
+                        if (split > 0) value = value[..split];
+                        twoLines = labels.Get(value, valueSize, subBrush, dpi).Width <= r.Width - 3;
+                    }
                     double y = r.Y + Math.Max(.2, (r.Height - lineHeight * (twoLines ? 2 : 1)) / 2);
-                    string label = !twoLines && r.Width > 120 ? item.Name + " · " + (item.ValueText ?? CompactSize(item.Bytes)) : item.Name;
+                    string label = !twoLines && r.Width > 120 ? item.Name + " · " + value : item.Name;
                     dc.PushClip(new RectangleGeometry(r));
                     Text(dc, label, r.X + .65, y, r.Width - 1.3, fontSize, textBrush, true);
-                    if (twoLines) Text(dc, item.ValueText ?? CompactSize(item.Bytes), r.X + .65, y + lineHeight, r.Width - 1.3, Math.Min(10, fontSize), subBrush, true);
+                    if (twoLines) Text(dc, value, r.X + .65, y + lineHeight, r.Width - 1.3, valueSize, subBrush, true);
                     dc.Pop(); labelled++;
                 }
                 else unlabelled++;
@@ -279,7 +291,8 @@ public sealed class TreemapView : FrameworkElement
         group.Freeze();
         return new Frame(group, targets, hidden, labelled, unlabelled, clock.Elapsed.TotalMilliseconds, expanded);
     }
-    private static double LabelSize(double width, double height) => height < 13 || width < 22 ? 8 : width < 40 ? 9 : 10.5;
+    private static double LabelSize(double width, double height) => height < 13 || width < 22 ? 8 : width < 40 ? 9 :
+        width >= 220 && height >= 110 ? 15 : width >= 124 && height >= 60 ? 13 : 10.5;
     private static string CompactSize(long bytes) => DisplayFormat.Size(bytes).Replace(" KiB", "K").Replace(" MiB", "M").Replace(" GiB", "G").Replace(" TiB", "T").Replace(" B", "B");
     private void DrawOverlay()
     {
@@ -292,21 +305,22 @@ public sealed class TreemapView : FrameworkElement
                 dc.DrawRectangle(null, new Pen(Brush(color), active ? 2 : 1), h.Rect);
             }
     }
-    private sealed record TextRun(string Text, double Size, Brush Brush, double Dpi, DrawingGroup Drawing, double Width, double Height);
+    private sealed record TextRun(string Text, double Size, Brush Brush, double Dpi, double Limit, DrawingGroup Drawing, double Width, double Height);
     private sealed class LabelCache
     {
         // Reuse shaped glyphs; fixed capacity prevents unbounded growth while browsing millions of names.
         private readonly TextRun?[] cache = new TextRun?[8192];
-        public TextRun Get(string text, double size, Brush brush, double dpi)
+        public TextRun Get(string text, double size, Brush brush, double dpi, double limit = 0)
         {
-            int slot = HashCode.Combine(text, size, brush, dpi) & (cache.Length - 1);
+            int slot = HashCode.Combine(text, size, brush, dpi, limit) & (cache.Length - 1);
             var cached = cache[slot];
-            if (cached is not null && cached.Text == text && cached.Size == size && cached.Brush == brush && cached.Dpi == dpi) return cached;
+            if (cached is not null && cached.Text == text && cached.Size == size && cached.Brush == brush && cached.Dpi == dpi && cached.Limit == limit) return cached;
             var formatted = new FormattedText(text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, Typeface, size, brush, dpi) { MaxLineCount = 1 };
+            if (limit > 0) { formatted.MaxTextWidth = limit; formatted.Trimming = TextTrimming.CharacterEllipsis; }
             var drawing = new DrawingGroup();
             using (var dc = drawing.Open()) dc.DrawText(formatted, new Point());
             drawing.Freeze();
-            return cache[slot] = new TextRun(text, size, brush, dpi, drawing, formatted.WidthIncludingTrailingWhitespace, formatted.Height);
+            return cache[slot] = new TextRun(text, size, brush, dpi, limit, drawing, formatted.WidthIncludingTrailingWhitespace, formatted.Height);
         }
     }
     private static Rect Inset(MapRect r, double pad) => new(r.X + pad, r.Y + pad, Math.Max(0, r.Width - 2 * pad), Math.Max(0, r.Height - 2 * pad));

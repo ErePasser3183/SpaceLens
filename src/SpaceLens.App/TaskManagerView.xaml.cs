@@ -17,6 +17,7 @@ public partial class TaskManagerView : UserControl
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly ProcessTreeBuilder builder = new();
+    private readonly ProcessHistory history = new();
     private ProcessSampler sampler = new();
     private ProcessSnapshot? snapshot;
     private ProcessTree? tree;
@@ -26,13 +27,22 @@ public partial class TaskManagerView : UserControl
     private readonly HashSet<string> expanded = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> collapsed = new(StringComparer.OrdinalIgnoreCase);
     private readonly Stack<string?> back = new(), forward = new();
-    private ProcessMetric Metric => TaskMetric.SelectedIndex == 1 ? ProcessMetric.Cpu : ProcessMetric.Memory;
+    private ProcessMetric Metric => TaskMetric.SelectedIndex switch
+    {
+        1 => ProcessMetric.Cpu, 2 => ProcessMetric.Growth, 3 => ProcessMetric.Io,
+        4 => ProcessMetric.Gpu, 5 => ProcessMetric.Dedicated, _ => ProcessMetric.Memory
+    };
+    private int GrowthMinutes => GrowthWindow.SelectedIndex switch { 0 => 1, 2 => 30, _ => 5 };
+    public event Action<string>? ShowOnDiskRequested;
 
     public TaskManagerView()
     {
         InitializeComponent();
         ready = true;
         timer.Tick += async (_, _) => await RefreshAsync();
+        memoryNoticeTimer.Tick += ClearMemoryNotice;
+        holdGuard.Tick += VerifyHeldKey;
+        TaskMap.PreviewMouseDown += (_, _) => TaskMap.Focus();
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); context++; Present(); };
         TaskMap.Selected += id => { selected = id; TaskMap.Select(id); };
         TaskMap.Entered += id => { if (tree?.Nodes.GetValueOrDefault(id) is { IsGroup: true } node) Navigate(node.Group); };
@@ -44,14 +54,16 @@ public partial class TaskManagerView : UserControl
             context++; Present();
         };
         TaskMap.ContextRequested += (id, _) => ShowProcessMenu(id, TaskMap);
-        Unloaded += (_, _) => SetActive(false);
+        Unloaded += (_, _) => { SetActive(false); memoryNoticeTimer.Stop(); };
     }
 
     public void SetActive(bool value)
     {
         if (active == value) return;
         active = value; generation++;
+        if (!active) ReleaseTaskView();
         timer.Stop(); searchTimer.Stop();
+        UpdateGpuSession();
         if (value)
         {
             sampler = new(); // A return to this view starts a fresh CPU measurement interval.
@@ -65,12 +77,20 @@ public partial class TaskManagerView : UserControl
         if (!active || busy) return;
         int version = generation;
         var source = sampler;
+        var gpu = gpuSession;
         busy = true;
         try
         {
-            var next = await Task.Run(source.Sample);
+            var (next, readings) = await Task.Run(() =>
+            {
+                var frame = source.Sample();
+                return (frame, gpu?.Sample(frame));
+            });
             if (!active || version != generation) return;
-            snapshot = next; Present();
+            snapshot = next;
+            gpuData = ReferenceEquals(gpuSession, gpu) ? readings : null;
+            history.Record(next);
+            Present();
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException)
         { if (active && version == generation) TaskStatus.Text = "进程读取暂不可用：" + ex.Message; }
@@ -78,9 +98,14 @@ public partial class TaskManagerView : UserControl
     }
     private void Present()
     {
-        if (!ready || snapshot is null) return;
-        tree = builder.Build(snapshot, Metric, TaskSearch.Text.Trim(), group, depth, expanded, collapsed);
+        if (!ready || snapshot is null || heldWindow is not null) return;
+        tree = builder.Build(snapshot, Metric, TaskSearch.Text.Trim(), group, depth, expanded, collapsed, history, GrowthMinutes, gpuData);
         TaskMap.SetItems(tree.Map, HashCode.Combine(context, Metric, group, depth));
+        if (pendingFocus is int focus && tree.Nodes.ContainsKey(focus))
+        {
+            selected = focus;
+            pendingFocus = null;
+        }
         if (tree.Nodes.ContainsKey(selected)) TaskMap.Select(selected); else selected = -1;
         TaskList.ItemsSource = tree.Rows;
         TaskList.SelectedItem = tree.Rows.FirstOrDefault(p => p.Id == selected);
@@ -91,17 +116,56 @@ public partial class TaskManagerView : UserControl
         string memoryStatus = snapshot.Memory is { } memory
             ? $"内存占用 {memory.UsedPercent:F1}%（{DisplayFormat.Size((long)memory.Used)} / {DisplayFormat.Size((long)memory.Total)}）"
             : "内存占用 —";
-        TaskMetricCaption.Text = Metric == ProcessMetric.Memory ? memoryStatus : "CPU · 相对占用面积";
+        TimeSpan coverage = Metric == ProcessMetric.Growth && tree.Rows.Count > 0
+            ? tree.Rows.Max(p => p.Growth.Elapsed) : history.Coverage(GrowthMinutes);
+        string duration = coverage > TimeSpan.Zero ? DisplayFormat.Duration(coverage) : "等待采样";
+        TaskMetricCaption.Text = Metric switch
+        {
+            ProcessMetric.Cpu => "CPU · 相对占用面积",
+            ProcessMetric.Growth => $"工作集正增长 · {duration}",
+            ProcessMetric.Io => "进程 I/O · 读取 + 写入",
+            ProcessMetric.Gpu => "GPU · 组内最高使用率",
+            ProcessMetric.Dedicated => "专用显存 · 已知用量合计",
+            _ => memoryStatus
+        };
+        TaskMetricCaption.ToolTip = Metric switch
+        {
+            ProcessMetric.Growth => $"近 {GrowthMinutes} 分钟内，最长有效采样跨度为 {duration}。程序方块合计各进程正增长，列表含负值与新启动项。新进程从首次读数开始比较。工作集变化本身不能证明内存泄漏。",
+            ProcessMetric.Io => "已知的每秒读写字节数，包括文件、网络和设备。首次采样和读取受限时显示 —。",
+            ProcessMetric.Gpu or ProcessMetric.Dedicated => GpuHelp,
+            _ => TaskMetricCaption.Text
+        };
         TaskEmpty.Visibility = tree.Map.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         bool hasCpuSample = tree.Rows.Any(p => p.CpuPercent.HasValue);
-        TaskEmpty.Text = tree.Rows.Count == 0 ? "没有匹配进程" : Metric == ProcessMetric.Cpu
-            ? hasCpuSample ? "本次采样没有可显示的 CPU 活动；0% 与暂不可读的进程可在列表查看" : "正在等待有效 CPU 采样…"
-            : "本次采样没有可显示的内存数据";
+        TaskEmpty.Text = tree.Rows.Count == 0 ? "没有匹配进程" : Metric switch
+        {
+            ProcessMetric.Cpu => hasCpuSample ? "本次采样没有 CPU 活动，可按 F8 查看列表" : "正在等待有效 CPU 采样…",
+            ProcessMetric.Growth => coverage == TimeSpan.Zero ? "正在记录内存基线，等待下次采样…" : "暂无可比较的正增长，按 F8 查看全部变化",
+            ProcessMetric.Io => tree.Rows.Any(p => p.Io.HasValue) ? "本次采样没有读写活动，按 F8 查看列表" : "等待有效的进程 I/O 采样…",
+            ProcessMetric.Gpu or ProcessMetric.Dedicated when gpuData is null => "正在读取 GPU 性能计数器…",
+            ProcessMetric.Gpu => gpuData?.Status ?? (tree.Rows.Any(p => p.Gpu?.GpuPercent.HasValue == true)
+                ? "本次采样没有 GPU 活动，按 F8 查看列表" : "暂无匹配的 GPU 读数，系统或驱动可能不支持"),
+            ProcessMetric.Dedicated => gpuData?.Status ?? (tree.Rows.Any(p => p.Gpu?.DedicatedBytes.HasValue == true)
+                ? "本次采样没有专用显存占用" : "暂无专用显存读数，系统或驱动可能不支持"),
+            _ => "本次采样没有可显示的内存数据"
+        };
         int programs = tree.Rows.Select(p => p.Group).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         string cpuStatus = hasCpuSample ? $"已知 CPU {tree.Rows.Sum(p => p.CpuPercent ?? 0):F1}%" : "CPU 等待有效采样";
-        TaskStatus.Text = $"{tree.Rows.Count} 进程 · {programs} 程序    {memoryStatus}    {cpuStatus}";
+        string summary = Metric switch
+        {
+            ProcessMetric.Growth => $"正增长合计 {DisplayFormat.Size(tree.Rows.Sum(p => p.Weight(Metric)))} · 新启动 {tree.Rows.Count(p => p.Growth.NewProcess)} 个 · 最长对比 {duration}",
+            ProcessMetric.Io when tree.Rows.Any(p => p.Io.HasValue) =>
+                $"已知进程 I/O    读 {DisplayFormat.Size(tree.Rows.Sum(p => p.Io?.Read ?? 0))}/s · 写 {DisplayFormat.Size(tree.Rows.Sum(p => p.Io?.Write ?? 0))}/s",
+            ProcessMetric.Io => "进程 I/O 暂无有效读数",
+            ProcessMetric.Gpu => gpuData?.Status ?? "GPU 取进程最忙引擎，组内取最高值",
+            ProcessMetric.Dedicated => gpuData?.Status ?? (tree.Rows.Any(p => p.Gpu?.DedicatedBytes.HasValue == true)
+                ? $"已知专用显存合计 {DisplayFormat.Size(tree.Rows.Sum(p => p.Gpu?.DedicatedBytes ?? 0))}" : "等待专用显存读数"),
+            _ => $"{memoryStatus}    {cpuStatus}"
+        };
+        TaskStatus.Text = $"{tree.Rows.Count} 进程 · {programs} 程序    {summary}";
         if (snapshot.Unavailable > 0) TaskStatus.Text += $"    {snapshot.Unavailable} 项受限 / 已退出";
-        TaskStatus.ToolTip = "内存占用为整机当前已用内存比例；方块百分比为程序内存占整机总内存的比例。共享内存可能被多个进程重复计入，程序相加不等于整机占用。CPU 为采样区间内占整机算力的比例；— 表示暂时无法读取。";
+        TaskStatus.ToolTip = WantsGpu || Metric is ProcessMetric.Growth or ProcessMetric.Io ? TaskMetricCaption.ToolTip :
+            "内存占用为整机当前已用内存比例，方块百分比为程序内存占整机总内存的比例。共享内存可能被多个进程重复计入，程序相加不等于整机占用。CPU 为采样区间内占整机算力的比例，— 表示暂时无法读取。";
         UpdateRefreshState();
     }
     private void Navigate(string? target, bool remember = true)
@@ -115,8 +179,24 @@ public partial class TaskManagerView : UserControl
     private async void RefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
     private void LessClick(object sender, RoutedEventArgs e) { depth = 1; expanded.Clear(); collapsed.Clear(); context++; TaskDepth.Text = "1 层"; Present(); }
     private void MoreClick(object sender, RoutedEventArgs e) { depth = 2; expanded.Clear(); collapsed.Clear(); context++; TaskDepth.Text = "2 层"; Present(); }
-    private void SearchChanged(object sender, TextChangedEventArgs e) { if (!ready) return; searchTimer.Stop(); searchTimer.Start(); }
-    private void MetricChanged(object sender, SelectionChangedEventArgs e) { if (ready) { context++; Present(); } }
+    private void SearchChanged(object sender, TextChangedEventArgs e) { if (!ready) return; pendingFocus = null; searchTimer.Stop(); searchTimer.Start(); }
+    private void MetricChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!ready) return;
+        bool growth = Metric == ProcessMetric.Growth, io = Metric == ProcessMetric.Io;
+        GrowthWindow.Visibility = GrowthColumn.Visibility = TrendColumn.Visibility = growth ? Visibility.Visible : Visibility.Collapsed;
+        CpuColumn.Visibility = growth || io || WantsGpu ? Visibility.Collapsed : Visibility.Visible;
+        MemoryColumn.Visibility = io || WantsGpu ? Visibility.Collapsed : Visibility.Visible;
+        ReadColumn.Visibility = WriteColumn.Visibility = io ? Visibility.Visible : Visibility.Collapsed;
+        GpuColumn.Visibility = DedicatedColumn.Visibility = WantsGpu ? Visibility.Visible : Visibility.Collapsed;
+        bool startingGpu = active && WantsGpu && gpuSession is null;
+        UpdateGpuSession();
+        if (listVisible && ReferenceEquals(sender, TaskMetric)) TaskListWidth.Width = new(DefaultListWidth);
+        context++;
+        Present();
+        if (startingGpu) _ = RefreshAsync();
+    }
+    private double DefaultListWidth => Metric switch { ProcessMetric.Growth => 625, ProcessMetric.Io => 480, _ => 440 };
     private void SelectionChanged(object sender, SelectionChangedEventArgs e) { if (TaskList.SelectedItem is ProcessNode node) { selected = node.Id; TaskMap.Select(selected); } }
     private void ListRightClick(object sender, MouseButtonEventArgs e)
     {
@@ -127,7 +207,7 @@ public partial class TaskManagerView : UserControl
     private void ListClick(object sender, RoutedEventArgs e)
     {
         listVisible = !listVisible;
-        TaskListWidth.Width = new(listVisible ? 440 : 0); TaskListWidth.MinWidth = listVisible ? 330 : 0;
+        TaskListWidth.Width = new(listVisible ? DefaultListWidth : 0); TaskListWidth.MinWidth = listVisible ? 330 : 0;
         TaskDividerWidth.Width = new(listVisible ? 6 : 0);
         TaskListPanel.Visibility = TaskDivider.Visibility = listVisible ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -135,7 +215,20 @@ public partial class TaskManagerView : UserControl
     private void SettingsClick(object sender, RoutedEventArgs e) => SettingsRequested?.Invoke((FrameworkElement)sender);
     public bool HandleShortcut(KeyEventArgs e)
     {
-        if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) { TaskSearch.Focus(); TaskSearch.SelectAll(); }
+        if (e.Key == Key.Space && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            if (!CanHoldTaskView() || Window.GetWindow(this) is not { IsActive: true } owner)
+            {
+                ReleaseTaskView();
+                return false;
+            }
+            if (heldWindow is null)
+            {
+                if (e.IsRepeat) return false;
+                HoldTaskView(owner);
+            }
+        }
+        else if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control) { TaskSearch.Focus(); TaskSearch.SelectAll(); }
         else if (e.Key == Key.F5) _ = RefreshAsync();
         else if (e.Key == Key.F8) ListClick(this, new());
         else if (Keyboard.Modifiers == ModifierKeys.Alt && e.SystemKey == Key.Left) BackClick(this, new());
@@ -152,9 +245,12 @@ public partial class TaskManagerView : UserControl
     private ContextMenu BuildProcessMenu(ProcessNode node, FrameworkElement target)
     {
         var menu = new ContextMenu { PlacementTarget = target };
-        ProcessSample[] targets = node.IsGroup
-            ? tree!.Rows.Where(p => p.Group.Equals(node.Group, StringComparison.OrdinalIgnoreCase)).Select(p => p.Process!).ToArray()
-            : [node.Process!];
+        // Keep exactly the rows and metric visible when the user opened the menu.
+        var displayedMetric = Metric;
+        ProcessNode[] members = node.IsGroup
+            ? tree!.Rows.Where(p => p.Group.Equals(node.Group, StringComparison.OrdinalIgnoreCase)).ToArray()
+            : [node];
+        var targets = members.Select(p => p.Process!).ToArray();
         if (node.IsGroup)
         {
             var open = new MenuItem { Header = "查看此程序的进程" }; open.Click += (_, _) => Navigate(node.Group); menu.Items.Add(open);
@@ -163,16 +259,16 @@ public partial class TaskManagerView : UserControl
         {
             var reveal = new MenuItem { Header = "打开文件所在位置" }; reveal.Click += (_, _) => RevealProcess(node); menu.Items.Add(reveal);
         }
+        var disk = new MenuItem { Header = "在磁盘图中查看", IsEnabled = targets.Any(p => p.StartTicks > 0) && ShowOnDiskRequested is not null };
+        disk.Click += async (_, _) => await ShowProcessOnDiskAsync(targets);
+        menu.Items.Add(disk);
         var end = new MenuItem
         {
             Header = node.IsGroup ? $"结束此组进程（{targets.Length}）…" : "结束此进程…",
-            IsEnabled = targets.Length > 0 && targets.All(p => p.StartTicks > 0 && p.Pid > 4 && p.Pid != Environment.ProcessId),
+            IsEnabled = targets.Any(CanRequestEnd),
             ToolTip = "结束前会确认；系统关键进程和当前程序不能结束。"
         };
-        end.Click += async (_, _) => await EndProcessesAsync(targets, () => MessageBox.Show(Window.GetWindow(this),
-            targets.Length == 1 ? $"结束 {targets[0].Name}（PID {targets[0].Pid}）？\n未保存的内容可能丢失。"
-                : $"结束当前方块中 {node.Group} 的 {targets.Length} 个进程？\n该程序中未保存的内容可能丢失。",
-            "结束进程", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
+        end.Click += async (_, _) => await ConfirmEndAsync(members, displayedMetric, node.IsGroup);
         menu.Items.Add(end);
         var copy = new MenuItem { Header = "复制进程信息" };
         copy.Click += (_, _) => { try { Clipboard.SetText(node.Detail); } catch (COMException) { TaskStatus.Text = "剪贴板正忙，请稍后重试。"; } };

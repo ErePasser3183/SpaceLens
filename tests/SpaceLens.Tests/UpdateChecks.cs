@@ -36,9 +36,18 @@ internal static class UpdateChecks
             service.PrepareForExit();
             check(!service.Busy && backend.PendingVersion is null && backend.Applies == 0, "disabling during download cancels it and does not schedule installation");
 
-            backend = new FakeUpdater { Failure = true }; service = new(backend, new(Path.Combine(root, "fourth.json")));
+            backend = new FakeUpdater { Failure = new IOException("network failure") }; service = new(backend, new(Path.Combine(root, "fourth.json")));
             await service.CheckAsync(); service.PrepareForExit();
-            check(!service.Busy && backend.Applies == 0 && service.Status.Contains("暂不可用"), "failed update remains non-blocking and never schedules replacement");
+            check(!service.Busy && backend.Applies == 0 && service.Status.Contains("下载失败"), "failed download remains non-blocking and never schedules replacement");
+
+            foreach (var error in new Exception[] { new InvalidDataException(), new Velopack.Exceptions.ChecksumFailedException("fixture") })
+            {
+                backend = new FakeUpdater { Failure = error };
+                service = new(backend, new(Path.Combine(root, "checksum.json")));
+                await service.CheckAsync(); service.PrepareForExit();
+                check(backend.Applies == 0 && service.Status.Contains("校验失败") && !service.Status.Contains("保留"),
+                    "invalid package reports verification failure without promising resumable progress");
+            }
 
             backend = new FakeUpdater { PendingVersion = "1.2.0" }; service = new(backend, new(Path.Combine(root, "fifth.json")));
             await service.CheckAsync(); service.PrepareForExit();
@@ -48,6 +57,40 @@ internal static class UpdateChecks
             service = new(backend, new(Path.Combine(root, "sixth.json")));
             running = service.CheckAsync(); service.PrepareForExit(); await running;
             check(backend.Applies == 0 && backend.PendingVersion is null, "exit during an incomplete download leaves the running version intact");
+
+            foreach (bool disable in new[] { false, true })
+            {
+                backend = new FakeUpdater();
+                service = new(backend, new(Path.Combine(root, $"recheck-{disable}.json")));
+                await service.CheckAsync();
+                backend.CheckGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                running = service.CheckAsync();
+                check(service.Busy && !running.IsCompleted && backend.Downloads == 1, "second metadata check has not begun another download");
+                if (disable) service.SetAutomatic(false);
+                service.PrepareForExit(); service.PrepareForExit(); await running;
+                check(backend.Applies == (disable ? 0 : 1), disable
+                    ? "disabling during a recheck disarms the existing package"
+                    : "exit during a metadata recheck still applies the previously verified package once");
+            }
+
+            backend = new FakeUpdater { PendingVersion = "1.2.0", CheckGate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+            service = new(backend, new(Path.Combine(root, "existing.json")));
+            running = service.CheckOnStartupAsync(); service.PrepareForExit(); await running;
+            check(backend.Applies == 1 && backend.Downloads == 0, "a package prepared in the previous session survives exit during startup check");
+
+            backend = new FakeUpdater();
+            service = new(backend, new(Path.Combine(root, "replace.json")));
+            await service.CheckAsync();
+            backend.Offer = "1.3.0"; backend.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            running = service.CheckAsync();
+            check(service.Busy && backend.Downloads == 2, "a newer offer has begun replacing the previous package");
+            service.PrepareForExit(); await running;
+            check(backend.Applies == 0, "exit during a replacement download does not race the package writer");
+
+            backend = new FakeUpdater { PendingVersion = "1.2.0", Offer = "1.3.0", Failure = new InvalidDataException() };
+            service = new(backend, new(Path.Combine(root, "bad-replacement.json")));
+            await service.CheckAsync(); service.PrepareForExit();
+            check(backend.Applies == 0 && service.Status.Contains("校验失败"), "failed replacement cannot re-arm an older package");
 
             File.WriteAllText(Path.Combine(root, "corrupt.json"), "bad json");
             service = new(new FakeUpdater(), new(Path.Combine(root, "corrupt.json")));
@@ -73,18 +116,24 @@ internal static class UpdateChecks
         public string CurrentVersion => "1.1.0";
         public string? PendingVersion { get; set; }
         public int Checks, Downloads, Applies;
-        public bool Failure;
+        public Exception? Failure;
+        public string Offer = "1.2.0";
         public event Action<int>? DownloadProgressChanged;
-        public TaskCompletionSource? Gate;
-        public Task<string?> CheckAsync(CancellationToken cancellation) { Checks++; return Task.FromResult<string?>("1.2.0"); }
+        public TaskCompletionSource? Gate, CheckGate;
+        public async Task<string?> CheckAsync(CancellationToken cancellation)
+        {
+            Checks++;
+            if (CheckGate is not null) await CheckGate.Task.WaitAsync(cancellation);
+            return Offer;
+        }
         public async Task DownloadAsync(CancellationToken cancellation)
         {
             Downloads++;
             DownloadProgressChanged?.Invoke(50);
-            if (Failure) throw new IOException("checksum mismatch");
+            if (Failure is not null) throw Failure;
             if (Gate is not null) await Gate.Task.WaitAsync(cancellation);
             cancellation.ThrowIfCancellationRequested();
-            PendingVersion = "1.2.0";
+            PendingVersion = Offer;
         }
         public void ApplyOnExit() => Applies++;
     }

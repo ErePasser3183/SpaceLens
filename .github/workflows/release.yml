@@ -22,10 +22,10 @@ jobs:
         shell: pwsh
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
-          foreach ($mode in @('startup', 'deletion', 'tasks', 'menus')) {
+          foreach ($mode in @('startup', 'deletion', 'tasks', 'menus', 'growth', 'interactions')) {
             $output = Join-Path $PWD "artifacts/verify-$mode"
             $app = Start-Process "artifacts/package/$version/SpaceLens.exe" -ArgumentList "--verify-$mode", ('"' + $output + '"') -WindowStyle Hidden -Wait -PassThru
-            if ($app.ExitCode -ne 0 -or (Get-ChildItem $output -Filter '*failure*')) { throw "$mode verification failed" }
+            if ($app.ExitCode -ne 0 -or (Get-ChildItem $output -Filter '*failure*') -or !(Get-ChildItem $output -Filter '*passed*')) { throw "$mode verification failed" }
           }
       - name: Publish release
         shell: pwsh

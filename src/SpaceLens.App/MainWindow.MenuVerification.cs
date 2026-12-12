@@ -16,6 +16,9 @@ public partial class MainWindow
         var failures = new List<string>();
         try
         {
+            string version = typeof(App).Assembly.GetName().Version!.ToString(3);
+            if (!menu.Items.OfType<MenuItem>().Any(x => Equals(x.Header, "版本 " + version)))
+                failures.Add("Settings version differs from the executable version");
             foreach (var mode in new[] { AppThemeMode.Dark, AppThemeMode.Light, AppThemeMode.Dark })
             {
                 ThemeManager.SetMode(mode);

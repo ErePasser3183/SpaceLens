@@ -10,7 +10,7 @@ public partial class MainWindow
     internal void SetTaskMode(bool tasks)
     {
         taskMode = tasks;
-        foreach (var panel in new UIElement[] { DiskToolbar, DiskFilter, DiskMapPanel, DiskFooter })
+        foreach (var panel in new UIElement[] { DiskActions, DiskToolbar, DiskFilter, DiskMapPanel, DiskFooter })
             panel.Visibility = tasks ? Visibility.Collapsed : Visibility.Visible;
         ScanPanel.Visibility = !tasks && scanControl is not null ? Visibility.Visible : Visibility.Collapsed;
         TaskView.Visibility = tasks ? Visibility.Visible : Visibility.Collapsed;

@@ -67,14 +67,13 @@ public sealed class ResumableDownloader : IFileDownloader
             int percent = remote.Length > 0 ? (int)Math.Clamp(bytes * 100d / remote.Length, 0, 99) : 0;
             lock (fileLock) { if (percent == lastPercent) return; lastPercent = percent; progress(percent); }
         }
-        string assembled = Path.Combine(folder, "assembled.tmp");
-        try
+        if (remote.Range)
         {
-            if (remote.Range && remote.Length > 0)
-            {
-                try { await DownloadPartsAsync(url, headers, folder, remote, Report, token); }
-                catch (RangeRejectedException) { ClearParts(folder); remote = remote with { Range = false }; }
-            }
+            try { await DownloadPartsAsync(url, headers, folder, remote, Report, token); }
+            catch (RangeRejectedException) { ClearParts(folder); remote = remote with { Range = false }; }
+        }
+        for (int attempt = 0; ; attempt++)
+        {
             if (!remote.Range)
             {
                 await RetryAsync(async () =>
@@ -84,34 +83,64 @@ public sealed class ResumableDownloader : IFileDownloader
                     response.EnsureSuccessStatusCode();
                     if (response.StatusCode != HttpStatusCode.OK) throw new IOException("下载服务器返回了不完整内容。");
                     await using var output = new FileStream(PartPath(folder, 0), FileMode.Create, FileAccess.Write, FileShare.Read, 65536, true);
-                    await CopyResponseAsync(response, output, remote.Length, Report, token);
+                    long length = remote.Length >= 0 ? remote.Length : response.Content.Headers.ContentLength ?? -1;
+                    await CopyResponseAsync(response, output, length, Report, token);
                     return true;
                 }, token);
             }
+            try
+            {
+                await AssembleAndPublishAsync(folder, targetFile, remote, expected, token);
+                break;
+            }
+            catch (InvalidDataException)
+            {
+                // Never mix a failed checkpoint with the retry, or relax the expected hash.
+                ClearParts(folder);
+                File.Delete(statePath);
+                token.ThrowIfCancellationRequested();
+                if (attempt != 0) throw;
+                remote = remote with { Range = false };
+                Report(0);
+            }
+        }
+        ClearParts(folder);
+        File.Delete(statePath);
+        progress(100);
+    }
+
+    private static async Task AssembleAndPublishAsync(string folder, string targetFile, State remote, string? expected, CancellationToken token)
+    {
+        // Keep the staging file on the destination volume for a rename, not another full copy.
+        // On the usual same-drive path the checkpoint lock also protects the reusable scratch file.
+        targetFile = Path.GetFullPath(targetFile);
+        string destination = Path.GetDirectoryName(targetFile)!;
+        Directory.CreateDirectory(destination);
+        bool sameDrive = string.Equals(Path.GetPathRoot(folder), Path.GetPathRoot(destination), StringComparison.OrdinalIgnoreCase);
+        string assembled = sameDrive ? Path.Combine(folder, "assembled.tmp")
+            : Path.Combine(destination, $".spacelens-{Guid.NewGuid():N}.tmp");
+        if (sameDrive) File.Delete(assembled);
+        try
+        {
             int count = remote.Range ? remote.Parts : 1;
-            await using (var merged = new FileStream(assembled, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
+            await using (var merged = new FileStream(assembled, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 65536, true))
+            {
                 for (int i = 0; i < count; i++)
                 {
                     await using var part = File.OpenRead(PartPath(folder, i));
                     await part.CopyToAsync(merged, token);
                 }
-            if (remote.Length >= 0 && new FileInfo(assembled).Length != remote.Length) throw new InvalidDataException("更新包长度不一致。");
-            if (!string.IsNullOrEmpty(expected))
-            {
-                await using var stream = File.OpenRead(assembled);
-                string actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, token));
-                if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("更新包校验失败，已丢弃损坏的下载进度。");
+                if (remote.Length >= 0 && merged.Length != remote.Length) throw new InvalidDataException("更新包长度不一致。");
+                if (!string.IsNullOrEmpty(expected))
+                {
+                    merged.Position = 0;
+                    string actual = Convert.ToHexString(await SHA256.HashDataAsync(merged, token));
+                    if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("更新包校验失败，已丢弃损坏的下载进度。");
+                }
             }
             token.ThrowIfCancellationRequested();
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(targetFile))!);
-            await using (var input = File.OpenRead(assembled))
-            await using (var output = new FileStream(targetFile, FileMode.Create, FileAccess.Write, FileShare.None, 65536, true))
-                await input.CopyToAsync(output, token);
-            ClearParts(folder);
-            File.Delete(statePath);
-            progress(100);
+            File.Move(assembled, targetFile, overwrite: true);
         }
-        catch (InvalidDataException) { ClearParts(folder); File.Delete(statePath); throw; }
         finally { if (File.Exists(assembled)) File.Delete(assembled); }
     }
 
@@ -120,11 +149,15 @@ public sealed class ResumableDownloader : IFileDownloader
         using var request = Request(url, headers);
         request.Headers.Range = new RangeHeaderValue(0, 0);
         using var response = await SendAsync(request, token);
+        if (response.StatusCode is HttpStatusCode.RequestedRangeNotSatisfiable or HttpStatusCode.BadRequest or HttpStatusCode.NotImplemented)
+            return State.SingleStream;
         response.EnsureSuccessStatusCode();
         var range = response.Content.Headers.ContentRange;
         bool supportsRange = response.StatusCode == HttpStatusCode.PartialContent && range?.Unit == "bytes" && range.From == 0 && range.To == 0 && range.Length > 0;
+        // A malformed 206 describes only the probe. Its Content-Length is not the package size.
+        if (response.StatusCode == HttpStatusCode.PartialContent && (!supportsRange || response.Content.Headers.ContentLength is not (null or 1)))
+            return State.SingleStream;
         long length = supportsRange ? range!.Length!.Value : response.Content.Headers.ContentLength ?? -1;
-        if (response.StatusCode == HttpStatusCode.PartialContent && !supportsRange) throw new IOException("下载服务器的分段响应无效。");
         string? etag = response.Headers.ETag is { IsWeak: false } tag ? tag.ToString() : null;
         return new(length, etag, response.Content.Headers.LastModified, supportsRange, length >= 4 * 1024 * 1024 ? 4 : 1);
     }
@@ -265,6 +298,9 @@ public sealed class ResumableDownloader : IFileDownloader
     {
         for (int i = 0; i < 4; i++) File.Delete(PartPath(folder, i));
     }
-    private sealed record State(long Length, string? ETag, DateTimeOffset? Modified, bool Range, int Parts);
+    private sealed record State(long Length, string? ETag, DateTimeOffset? Modified, bool Range, int Parts)
+    {
+        public static State SingleStream { get; } = new(-1, null, null, false, 1);
+    }
     private sealed class RangeRejectedException : IOException;
 }

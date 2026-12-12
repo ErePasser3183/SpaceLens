@@ -35,7 +35,8 @@ internal static class DownloadChecks
                 "resume reports retained percentage and uses at most four parallel workers");
             check(!Directory.GetFiles(cache, "part-*.bin", SearchOption.AllDirectories).Any(), "verified successful download removes its partial files");
 
-            foreach (string mode in new[] { "no-range", "range-lost", "transient", "short-body", "unknown-length" })
+            foreach (string mode in new[] { "no-range", "range-lost", "transient", "short-body", "unknown-length",
+                "probe-416", "probe-invalid-range", "probe-wrong-length" })
             {
                 using var otherServer = new TestServer(bytes) { Mode = mode };
                 using var otherClient = new HttpClient(otherServer);
@@ -43,6 +44,8 @@ internal static class DownloadChecks
                 string file = Path.Combine(root, mode + ".nupkg");
                 await other.DownloadFile(url, file, _ => { });
                 check(File.ReadAllBytes(file).SequenceEqual(bytes), $"download survives {mode} responses without corrupting bytes");
+                if (mode.StartsWith("probe-", StringComparison.Ordinal))
+                    check(otherServer.FullRequests == 1, $"{mode} falls back to one ordinary GET, ignoring the length of the probe");
             }
 
             string corruptCache = Path.Combine(root, "corrupt"), corruptTarget = Path.Combine(root, "corrupt.nupkg");
@@ -53,12 +56,22 @@ internal static class DownloadChecks
             string piece = Directory.GetFiles(corruptCache, "part-*.bin", SearchOption.AllDirectories).First(p => new FileInfo(p).Length > 0);
             using (var tamper = File.Open(piece, FileMode.Open, FileAccess.ReadWrite)) { byte original = (byte)tamper.ReadByte(); tamper.Position = 0; tamper.WriteByte((byte)(original ^ 0xFF)); }
             File.WriteAllText(corruptTarget, "previous package");
+            int fullBefore = server.FullRequests;
+            await corrupt.DownloadFile(url, corruptTarget, _ => { });
+            check(server.FullRequests == fullBefore + 1 && File.ReadAllBytes(corruptTarget).SequenceEqual(bytes),
+                "a corrupt resumed checkpoint triggers one clean full download in the same operation");
+
+            corrupt.ExpectedSha256 = new string('0', 64);
+            File.WriteAllText(corruptTarget, "previous package");
+            before = server.BytesRead;
             bool rejected = false;
             try { await corrupt.DownloadFile(url, corruptTarget, _ => { }); } catch (InvalidDataException) { rejected = true; }
-            check(rejected && File.ReadAllText(corruptTarget) == "previous package" && !Directory.GetFiles(corruptCache, "part-*.bin", SearchOption.AllDirectories).Any(),
-                "checksum rejects corrupt checkpoints before publishing and clears them for a clean retry");
-            await corrupt.DownloadFile(url, corruptTarget, _ => { });
-            check(File.ReadAllBytes(corruptTarget).SequenceEqual(bytes), "retry after invalid checkpoint downloads a verified package");
+            check(rejected && server.BytesRead - before == 2L * bytes.Length && File.ReadAllText(corruptTarget) == "previous package",
+                "persistent checksum failure stops after one clean retry and preserves the previous target");
+            check(!Directory.GetFiles(corruptCache, "part-*.bin", SearchOption.AllDirectories).Any() &&
+                !Directory.GetFiles(corruptCache, "state.json", SearchOption.AllDirectories).Any() &&
+                !Directory.GetFiles(root, "*.tmp", SearchOption.AllDirectories).Any(),
+                "failed verification clears bad checkpoints and temporary output");
 
             string changedCache = Path.Combine(root, "changed"), changedTarget = Path.Combine(root, "changed.nupkg");
             using var changedServer = new TestServer(bytes);
@@ -111,7 +124,7 @@ internal static class DownloadChecks
         public string ETag = "\"first\"";
         public string Mode = "range";
         public long BytesRead;
-        public int MaxActive;
+        public int MaxActive, FullRequests;
         private int active, fault;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -119,6 +132,8 @@ internal static class DownloadChecks
             cancellationToken.ThrowIfCancellationRequested();
             var range = request.Headers.Range?.Ranges.Single();
             bool probe = range?.From == 0 && range.To == 0;
+            if (range is null) Interlocked.Increment(ref FullRequests);
+            if (probe && Mode == "probe-416") return Task.FromResult(new HttpResponseMessage(HttpStatusCode.RequestedRangeNotSatisfiable));
             if (!probe && Mode == "transient" && Interlocked.Increment(ref fault) == 1)
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
             bool partial = range is not null && Mode is not ("no-range" or "unknown-length") && (Mode != "range-lost" || probe);
@@ -130,7 +145,8 @@ internal static class DownloadChecks
             response.Headers.ETag = EntityTagHeaderValue.Parse(ETag);
             response.Content = new StreamContent(new BodyStream(Data, (int)start, delivered, this, probe));
             if (Mode != "unknown-length") response.Content.Headers.ContentLength = length;
-            if (partial) response.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, Data.Length);
+            if (partial && !(probe && Mode == "probe-invalid-range")) response.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, Data.Length);
+            if (probe && Mode == "probe-wrong-length") response.Content.Headers.ContentLength = 2;
             return Task.FromResult(response);
         }
 

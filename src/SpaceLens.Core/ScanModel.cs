@@ -33,12 +33,14 @@ public sealed class NodeStore
     private int directoryCount;
     private int[]? nameSlots;
     private int sharedNames;
-    private readonly string?[] nameCache = new string?[65536];
+    private string?[]? nameCache;
+    internal long Revision { get; private set; }
+    internal bool Complete { get; set; } = true;
     public object SyncRoot { get; } = new();
     public int Count { get; private set; }
     public int RemovedCount { get; private set; }
     public int LinkCount { get; private set; }
-    public NodeStore(bool shareNames = false) { if (shareNames) nameSlots = new int[1024]; }
+    public NodeStore(bool shareNames = false) { if (shareNames) nameSlots = new int[32]; }
     private ref StoredNode Node(int id) => ref chunks[id >> Shift][id & Mask];
     private ref DirectoryData Directory(int index) => ref directories[index >> Shift][index & Mask];
     public DiskNode this[int index]
@@ -52,8 +54,21 @@ public sealed class NodeStore
                 Parent = node.Parent, NextSibling = node.NextSibling, FirstChild = detail.FirstChild, Files = detail.Files, Folders = detail.Folders, Flags = flags };
         }
     }
-    public long StorageBytes => (long)chunks.Count * ChunkSize * System.Runtime.CompilerServices.Unsafe.SizeOf<StoredNode>()
-        + (long)directories.Count * ChunkSize * System.Runtime.CompilerServices.Unsafe.SizeOf<DirectoryData>();
+    public long StorageBytes => chunks.Sum(block => (long)block.Length) * System.Runtime.CompilerServices.Unsafe.SizeOf<StoredNode>()
+        + directories.Sum(block => (long)block.Length) * System.Runtime.CompilerServices.Unsafe.SizeOf<DirectoryData>();
+    // One live batch may contain thousands of new sibling directories. Grow only the first
+    // block of each store, keeping constant-time indexing for larger scans.
+    private static void EnsureSlot<T>(List<T[]> blocks, int index)
+    {
+        if (index == 0) blocks.Add(new T[8]);
+        else if ((index & Mask) == 0) blocks.Add(new T[ChunkSize]);
+        else if (index < ChunkSize && index == blocks[0].Length)
+        {
+            var first = blocks[0];
+            Array.Resize(ref first, index * 2);
+            blocks[0] = first;
+        }
+    }
     public void FinishBuilding() => nameSlots = null;
     private string ShareBuildingName(string name, int id)
     {
@@ -83,22 +98,25 @@ public sealed class NodeStore
     }
     public int Add(string name, int parent, long bytes, long modified, NodeFlags flags)
     {
-        // A fixed-size direct-mapped cache shares common names without an unbounded intern table.
+        // A bounded direct-mapped cache shares common names without an unbounded intern table.
         // Writers and background queries share SyncRoot after the initial scan.
         if (nameSlots is null && name.Length <= 96)
         {
+            if (nameCache is null || (Count >= nameCache.Length && nameCache.Length < 65536))
+                nameCache = new string?[Math.Clamp(Count, 16, 32768) * 2];
             int slot = StringComparer.Ordinal.GetHashCode(name) & (nameCache.Length - 1);
             if (string.Equals(nameCache[slot], name, StringComparison.Ordinal)) name = nameCache[slot]!;
             else nameCache[slot] = name;
         }
-        if ((Count & Mask) == 0) chunks.Add(new StoredNode[ChunkSize]);
+        EnsureSlot(chunks, Count);
+        Revision++;
         int index = Count++;
         if (nameSlots is not null) name = ShareBuildingName(name, index);
         int directory = -1;
         if ((flags & NodeFlags.Directory) != 0)
         {
             if (directoryCount >= 0x0ffffffe) throw new InvalidOperationException("目录数量超过支持范围。");
-            if ((directoryCount & Mask) == 0) directories.Add(new DirectoryData[ChunkSize]);
+            EnsureSlot(directories, directoryCount);
             directory = directoryCount++;
             Directory(directory) = new DirectoryData { FirstChild = -1 };
         }
@@ -114,10 +132,10 @@ public sealed class NodeStore
         for (int id = directory >= 0 ? Directory(directory).FirstChild : -1; id >= 0; id = Node(id).NextSibling) yield return id;
     }
     public bool IsActive(int id) => id >= 0 && id < Count && (this[id].Flags & NodeFlags.Removed) == 0;
-    public void MarkLink(int id) { if ((Node(id).Flags & NodeFlags.Link) == 0) { Node(id).Flags |= NodeFlags.Link; LinkCount++; } }
-    public void MarkUnreadable(int id) => Node(id).Flags |= NodeFlags.Unreadable;
+    public void MarkLink(int id) { if ((Node(id).Flags & NodeFlags.Link) == 0) { Node(id).Flags |= NodeFlags.Link; LinkCount++; Revision++; } }
+    public void MarkUnreadable(int id) { Node(id).Flags |= NodeFlags.Unreadable; Revision++; }
     public void UpdateMetadata(int id, string name, long bytes, long modifiedTicks)
-    { ref var node = ref Node(id); node.Name = name; node.Bytes = bytes; node.ModifiedTicks = modifiedTicks; }
+    { ref var node = ref Node(id); node.Name = name; node.Bytes = bytes; node.ModifiedTicks = modifiedTicks; Revision++; }
     public int FindPath(string path)
     {
         string relative = Path.GetRelativePath(this[0].Name, path);
@@ -136,6 +154,7 @@ public sealed class NodeStore
     }
     public void AdjustAncestors(int id, long bytes, int files, int folders)
     {
+        Revision++;
         for (; id >= 0; id = this[id].Parent)
         {
             ref var node = ref Node(id); node.Bytes += bytes;
@@ -185,7 +204,7 @@ public sealed class NodeStore
     }
     public NodeStore Compact()
     {
-        var next = new NodeStore();
+        var next = new NodeStore { Complete = Complete };
         var pending = new Stack<(int Old, int Parent)>(); pending.Push((0, -1));
         while (pending.TryPop(out var item))
         {
@@ -219,6 +238,7 @@ public sealed class NodeStore
     // Parent is always created before child, so a reverse pass replaces recursive aggregation.
     public void Aggregate()
     {
+        Revision++;
         for (int i = Count - 1; i > 0; i--)
         {
             var node = this[i];

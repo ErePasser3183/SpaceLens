@@ -77,6 +77,7 @@ public sealed record EntryUpdate(string Path, DiskNode? Metadata, NodeStore? Sub
 public sealed record LiveUpdate(IReadOnlyList<EntryUpdate> Entries, IReadOnlyList<ScanIssue> Issues,
     int IssueCount, int SkippedLinks, ScanResult? Replacement = null)
 {
+    private Dictionary<string, long>? ParentTimes { get; init; }
     public static LiveUpdate Read(NodeStore store, ChangeBatch batch, ScanControl control, bool lowImpact = false)
     {
         string root = store[0].Name;
@@ -87,6 +88,7 @@ public sealed record LiveUpdate(IReadOnlyList<EntryUpdate> Entries, IReadOnlyLis
         }
         var updates = new List<EntryUpdate>(); var issues = new List<ScanIssue>();
         var covered = new List<string>();
+        var changedParents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int issueCount = 0, links = 0;
         foreach (var change in batch.Changes.OrderBy(x => x.Path.Length))
         {
@@ -121,6 +123,7 @@ public sealed record LiveUpdate(IReadOnlyList<EntryUpdate> Entries, IReadOnlyLis
                 for (string? parent = Path.GetDirectoryName(path); parent is not null && SameOrInside(parent, root); parent = Path.GetDirectoryName(parent))
                     if ((File.GetAttributes(parent) & FileAttributes.ReparsePoint) != 0) { skip = true; break; }
                 if (skip) continue;
+                if (change.Structural && Path.GetDirectoryName(path) is { } container) changedParents.Add(container);
                 var info = new FileInfo(path); var attributes = File.GetAttributes(path);
                 bool directory = (attributes & FileAttributes.Directory) != 0;
                 bool link = (attributes & FileAttributes.ReparsePoint) != 0;
@@ -152,7 +155,21 @@ public sealed record LiveUpdate(IReadOnlyList<EntryUpdate> Entries, IReadOnlyLis
                 issueCount++; if (issues.Count < 200) issues.Add(new ScanIssue(path, ex.Message));
             }
         }
-        return new LiveUpdate(updates, issues, issueCount, links);
+        // A file creation or deletion need not produce a separate Changed signal for
+        // its containing directory. Read that timestamp only once per batch, off the UI thread.
+        var times = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var parent in changedParents)
+        {
+            control.Checkpoint();
+            try
+            {
+                var directory = new DirectoryInfo(parent);
+                if (directory.Exists && (directory.Attributes & FileAttributes.ReparsePoint) == 0)
+                    times.Add(parent, directory.LastWriteTimeUtc.Ticks);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+        }
+        return new LiveUpdate(updates, issues, issueCount, links) { ParentTimes = times };
     }
     private static bool SameOrInside(string path, string parent) => string.Equals(path.TrimEnd(Path.DirectorySeparatorChar), parent.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)
         || path.StartsWith(parent.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
@@ -194,6 +211,14 @@ public sealed record LiveUpdate(IReadOnlyList<EntryUpdate> Entries, IReadOnlyLis
                 }
                 else if (id > 0) { store.RemoveTree(id); changed = true; }
             }
+            if (ParentTimes is not null)
+                foreach (var (path, ticks) in ParentTimes)
+                {
+                    int id = store.FindPath(path);
+                    if (id < 0 || store[id] is not { IsDirectory: true } directory || directory.ModifiedTicks == ticks) continue;
+                    store.UpdateMetadata(id, directory.Name, directory.Bytes, ticks);
+                    changed = true;
+                }
         }
         return changed;
     }

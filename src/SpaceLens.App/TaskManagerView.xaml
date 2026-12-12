@@ -20,22 +20,42 @@
   <Grid Grid.Row="1" Margin="9,2,9,6"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
    <TextBlock Text="筛选" Foreground="{DynamicResource Muted}" Margin="0,0,9,0"/>
    <Grid Grid.Column="1" Margin="0,0,7,0">
-    <TextBox x:Name="TaskSearch" TextChanged="SearchChanged" ToolTip="程序名或 PID · Ctrl+F"/>
-    <TextBlock Text="程序名 / PID" Margin="14,0,14,2" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" IsHitTestVisible="False"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=TaskSearch}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
+    <TextBox x:Name="TaskSearch" TextChanged="SearchChanged" ToolTip="程序名或 PID · Ctrl+F&#x0a;用空格组合条件，如 chrome mem:&gt;1GB cpu:&gt;10%&#x0a;精确匹配进程号可用 pid:1234"/>
+    <TextBlock Text="程序名 / PID / mem:&gt;1GB / cpu:&gt;10%" Margin="14,0,14,2" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" IsHitTestVisible="False"><TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding Text, ElementName=TaskSearch}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></TextBlock.Style></TextBlock>
    </Grid>
    <Button x:Name="TaskListButton" Grid.Column="3" Margin="7,0,0,0" Content="&#xE8FD;" FontFamily="Segoe MDL2 Assets" ToolTip="显示 / 隐藏进程列表 · F8" Click="ListClick" Style="{StaticResource IconButton}"/>
-   <ComboBox x:Name="TaskMetric" Grid.Column="2" Width="166" SelectedIndex="0" SelectionChanged="MetricChanged" ToolTip="方块面积对应所选指标；CPU 按整机总算力计算"><ComboBoxItem>内存占用</ComboBoxItem><ComboBoxItem>CPU 占用</ComboBoxItem></ComboBox>
+   <StackPanel Grid.Column="2" Orientation="Horizontal">
+    <ComboBox x:Name="GrowthWindow" Width="111" Margin="0,0,7,0" SelectedIndex="1" Visibility="Collapsed" SelectionChanged="MetricChanged" ToolTip="比较时段内最早一次有效采样与当前工作集。历史仅保存在内存中，切换到磁盘或最小化时暂停采样。">
+     <ComboBoxItem>近 1 分钟</ComboBoxItem><ComboBoxItem>近 5 分钟</ComboBoxItem><ComboBoxItem>近 30 分钟</ComboBoxItem>
+    </ComboBox>
+    <ComboBox x:Name="TaskMetric" Width="166" SelectedIndex="0" SelectionChanged="MetricChanged" ToolTip="方块面积对应所选指标。CPU 按整机总算力计算，进程 I/O 包括文件、网络和设备读写。">
+     <ComboBoxItem>内存占用</ComboBoxItem><ComboBoxItem>CPU 占用</ComboBoxItem><ComboBoxItem>内存增长</ComboBoxItem><ComboBoxItem>进程 I/O</ComboBoxItem>
+     <ComboBoxItem>GPU 占用</ComboBoxItem><ComboBoxItem>专用显存</ComboBoxItem>
+    </ComboBox>
+   </StackPanel>
   </Grid>
   <Grid Grid.Row="2" Margin="3,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*" MinWidth="300"/><ColumnDefinition x:Name="TaskDividerWidth" Width="0"/><ColumnDefinition x:Name="TaskListWidth" Width="0"/></Grid.ColumnDefinitions>
    <Border Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1"><Grid><Grid.RowDefinitions><RowDefinition Height="20"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-    <Border Background="{DynamicResource SurfaceAlt}"><DockPanel Margin="7,0"><TextBlock x:Name="TaskMapCaption" FontSize="11"/><TextBlock x:Name="TaskMetricCaption" Text="内存占用" HorizontalAlignment="Right" Foreground="{DynamicResource Muted}" FontSize="11"/></DockPanel></Border>
-    <local:TreemapView x:Name="TaskMap" Grid.Row="1" ClipToBounds="True"/>
-    <TextBlock x:Name="TaskEmpty" Grid.Row="1" Text="正在读取进程…" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}"/>
+    <Border Background="{DynamicResource SurfaceAlt}"><DockPanel Margin="7,0"><TextBlock x:Name="TaskMapCaption" FontSize="11" MaxWidth="150" TextTrimming="CharacterEllipsis"/><TextBlock x:Name="TaskMetricCaption" Text="内存占用" TextTrimming="CharacterEllipsis" HorizontalAlignment="Right" Foreground="{DynamicResource Muted}" FontSize="11"/></DockPanel></Border>
+    <local:TreemapView x:Name="TaskMap" Grid.Row="1" ClipToBounds="True" Focusable="True" FocusVisualStyle="{x:Null}"/>
+    <TextBlock x:Name="TaskEmpty" Grid.Row="1" Text="正在读取进程…" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="{DynamicResource Muted}" TextWrapping="Wrap" TextAlignment="Center" Margin="12,0"/>
    </Grid></Border>
    <GridSplitter x:Name="TaskDivider" Grid.Column="1" Width="5" HorizontalAlignment="Center" Background="Transparent" Visibility="Collapsed"/>
    <Border x:Name="TaskListPanel" Grid.Column="2" Visibility="Collapsed" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1">
     <DataGrid x:Name="TaskList" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="{DynamicResource Line}" BorderThickness="0" Background="{DynamicResource Surface}" SelectionMode="Single" CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False" CanUserReorderColumns="False" EnableRowVirtualization="True" EnableColumnVirtualization="True" VirtualizingPanel.VirtualizationMode="Recycling" SelectionChanged="SelectionChanged" PreviewMouseRightButtonDown="ListRightClick">
-     <DataGrid.Columns><DataGridTextColumn Header="进程" Binding="{Binding Group}" Width="*"/><DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="65"/><DataGridTextColumn Header="内存占用" Binding="{Binding MemoryText}" Width="155"/><DataGridTextColumn Header="CPU" Binding="{Binding Cpu}" Width="70"/></DataGrid.Columns>
+     <DataGrid.RowStyle><Style TargetType="DataGridRow" BasedOn="{StaticResource {x:Type DataGridRow}}"><Setter Property="ToolTip" Value="{Binding Detail}"/></Style></DataGrid.RowStyle>
+     <DataGrid.Columns>
+      <DataGridTextColumn Header="进程" Binding="{Binding Group}" Width="*" MinWidth="90"/>
+      <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="75"/>
+      <DataGridTextColumn x:Name="MemoryColumn" Header="内存占用" Binding="{Binding MemoryText}" Width="155"/>
+      <DataGridTextColumn x:Name="CpuColumn" Header="CPU" Binding="{Binding Cpu}" Width="75"/>
+      <DataGridTextColumn x:Name="GrowthColumn" Header="内存变化" Binding="{Binding GrowthText}" Width="148" Visibility="Collapsed"/>
+      <DataGridTextColumn x:Name="TrendColumn" Header="趋势" Binding="{Binding Trend}" FontFamily="Consolas, Segoe UI Symbol" Width="110" Visibility="Collapsed"/>
+      <DataGridTextColumn x:Name="ReadColumn" Header="I/O 读取" Binding="{Binding ReadText}" Width="125" Visibility="Collapsed"/>
+      <DataGridTextColumn x:Name="WriteColumn" Header="I/O 写入" Binding="{Binding WriteText}" Width="125" Visibility="Collapsed"/>
+      <DataGridTextColumn x:Name="GpuColumn" Header="GPU" Binding="{Binding GpuText}" Width="90" Visibility="Collapsed"/>
+      <DataGridTextColumn x:Name="DedicatedColumn" Header="专用显存" Binding="{Binding DedicatedText}" Width="135" Visibility="Collapsed"/>
+     </DataGrid.Columns>
     </DataGrid>
    </Border>
   </Grid>

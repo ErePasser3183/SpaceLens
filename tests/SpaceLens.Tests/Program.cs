@@ -310,6 +310,9 @@ using (var liveScanControl = new ScanControl())
 Directory.Delete(Path.Combine(fixture, "loop"));
 File.SetAttributes(Path.Combine(fixture, "hidden.dat"), FileAttributes.Normal);
 Directory.Delete(fixture, true);
+DiskGrowthChecks.Run(Check);
+GpuChecks.Run(Check);
+FullExportChecks.Run(Check);
 await TaskChecks.Run(Check);
 await UpdateChecks.Run(Check);
 await DownloadChecks.Run(Check);

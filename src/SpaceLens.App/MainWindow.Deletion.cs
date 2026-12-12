@@ -27,7 +27,8 @@ public partial class MainWindow
     private async Task DeleteDiskItemAsync(string path, string root, bool permanent, ScanResult original,
         Func<string, string, bool>? confirm = null, Action<DiskDeletionTarget, bool>? execute = null)
     {
-        if (deleting || scanControl is not null) return;
+        if (deleting || snapshotBusy || scanControl is not null) return;
+        if (result?.Store != original.Store) { Notify("扫描结果已变化，请重新选择"); return; }
         try
         {
             var target = DiskDeletion.Capture(path, root);
@@ -37,35 +38,20 @@ public partial class MainWindow
             bool accepted = confirm?.Invoke(question, title) ?? MessageBox.Show(this, question, title, MessageBoxButton.YesNo,
                 permanent ? MessageBoxImage.Warning : MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
             if (!accepted) return;
+            if (result?.Store != original.Store) { Notify("目录已刷新，请再次确认目标"); return; }
             deleting = true;
             Notify("正在删除…");
             try { await DiskDeletion.DeleteAsync(target, permanent, execute); }
             finally
             {
                 // Refresh even after a partial failure; deleting a populated folder is not atomic.
-                if (!closing && ReferenceEquals(result, original))
+                if (!closing && result?.Store == original.Store)
                 {
                     if (liveChanges is not null) { liveChanges.Record(path, true); await UpdateLiveAsync(force: true); }
                     else
                     {
                         var patch = await Task.Run(() => { using var control = new ScanControl(); return LiveUpdate.Read(original.Store, new ChangeBatch([new(path, true)], false), control); });
-                        if (!closing && ReferenceEquals(result, original))
-                        {
-                            patch.Apply(original.Store);
-                            if (!original.Store.IsActive(current)) current = 0;
-                            if (selected >= 0 && !original.Store.IsActive(selected)) selected = -1;
-                            foreach (var history in new[] { backHistory, forwardHistory })
-                            {
-                                var remaining = history.Where(original.Store.IsActive).Reverse().ToArray();
-                                history.Clear(); foreach (int node in remaining) history.Push(node);
-                            }
-                            BackButton.IsEnabled = backHistory.Count > 0; ForwardButton.IsEnabled = forwardHistory.Count > 0;
-                            SizeMetric.Text = DisplayFormat.Size(original.Store[0].Bytes);
-                            FilesMetric.Text = original.Store[0].Files.ToString("N0");
-                            FoldersMetric.Text = $"{original.Store[0].Folders:N0} 个文件夹";
-                            TimeMetric.Text = $"更新于 {DateTime.Now:HH:mm:ss}";
-                            await UpdateViewAsync();
-                        }
+                        if (!closing && result?.Store == original.Store) await ApplyDiskChangesAsync(result, patch);
                     }
                 }
             }

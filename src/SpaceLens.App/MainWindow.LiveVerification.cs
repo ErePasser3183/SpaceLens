@@ -37,6 +37,14 @@ public partial class MainWindow
             check(result!.Store[0].Bytes == 0, "monitoring can be stopped without background reads");
             StartLive(fixture); liveChanges!.RequestReconcile(); await UpdateLiveAsync(true);
             check(result!.Store[0].Bytes == 77, "reenabling monitoring reconciles changes made while off");
+            string changing = Path.Combine(fixture, "changing");
+            Directory.CreateDirectory(changing);
+            await Until(() => result!.Store.FindPath(changing) >= 0 && !liveBusy);
+            Navigate(result!.Store.FindPath(changing)); await UpdateViewAsync();
+            Directory.Delete(changing);
+            File.WriteAllBytes(changing, new byte[9]);
+            await Until(() => result!.Store[0].Bytes == 86 && !liveBusy);
+            check(current == 0 && result!.Store[current].IsDirectory, "folder replaced by file returns to a surviving parent");
         }
         finally
         {

@@ -40,6 +40,8 @@ public partial class MainWindow : Window
         initialPath = path;
         InitializeComponent();
         TaskView.SettingsRequested += OpenSettings;
+        TaskView.ShowOnDiskRequested += async file => await LocateOnDiskAsync(file);
+        Closed += (_, _) => { lifetime.Cancel(); lifetime.Dispose(); };
         MapRootName.ToolTip = "目录总量包含未显示的极小项；方块面积按同级可见项的相对大小分配。";
         ThemeManager.Attach(this);
         ThemeManager.Changed += OnThemeChanged;
@@ -52,6 +54,7 @@ public partial class MainWindow : Window
         ready = true;
         noticeTimer.Tick += (_, _) => { noticeTimer.Stop(); StatusText.Visibility = Visibility.Collapsed; StatusMetrics.Visibility = Visibility.Visible; };
         Map.Selected += SelectNode;
+        Map.Describe = DescribeFile;
         Map.Entered += Navigate;
         Map.ExpandRequested += ExpandNode;
         Map.ContextRequested += (id, _) => ShowContextMenu(id, Map);
@@ -93,7 +96,7 @@ public partial class MainWindow : Window
 
     private async Task StartScanAsync(string path)
     {
-        if (scanControl is not null || starting) { Notify("请先停止当前扫描，再扫描其他位置。"); return; }
+        if (scanControl is not null || starting || deleting || snapshotBusy) { Notify("请等待当前操作完成，再扫描其他位置。"); return; }
         starting = true;
         try
         {
@@ -104,6 +107,8 @@ public partial class MainWindow : Window
             if (!exists) { Notify("目录不存在或当前无法访问，请检查路径。"); return; }
             if (closing) return;
             StopLive();
+            if (baseline?.MatchesRoot(path) != true) { baseline = null; SetMetric(false); }
+            displayedStore = null;
             viewCancellation?.Cancel(); viewVersion++;
             result = null; view = null; current = 0; selected = -1;
             backHistory.Clear(); forwardHistory.Clear(); BackButton.IsEnabled = ForwardButton.IsEnabled = false;
@@ -143,7 +148,14 @@ public partial class MainWindow : Window
             if (closing) return;
             SizeMetric.Text = DisplayFormat.Size(result.Store[0].Bytes); FilesMetric.Text = result.Store[0].Files.ToString("N0");
             FoldersMetric.Text = $"{result.Store[0].Folders:N0} 个文件夹";
-            if (result.Cancelled) StopLive();
+            if (result.Cancelled) { StopLive(); SetMetric(false); }
+            else if (baseline is null)
+            {
+                StateMetric.Text = "记录对比起点";
+                PauseButton.IsEnabled = false;
+                await SnapshotAsync(initial: true);
+                if (closing) return;
+            }
             StateMetric.Text = result.Cancelled ? "部分结果" : liveChanges is not null ? "实时更新" : result.IssueCount > 0 ? "完成 · 有跳过" : "已完成";
             TimeMetric.Text = $"用时 {DisplayFormat.Duration(result.Elapsed)}";
             IssuesButton.Content = $"{result.IssueCount:N0} 项异常"; LinkMetric.Text = $"跳过 {result.SkippedLinks:N0} 个链接 / 重解析点";
@@ -165,7 +177,8 @@ public partial class MainWindow : Window
     }
 
     private QueryOptions Options() => new(SearchBox.Text.Trim(), ComboText(TypeFilter), SizeFilter.SelectedIndex switch { 1 => 100L << 20, 2 => 1L << 30, 3 => 10L << 30, _ => 0 }, largest, ComboText(SortBox), MapDepth: mapDepth,
-        MapLimit: Math.Clamp((int)(Map.ActualWidth * Map.ActualHeight / 64), 6000, 12000), ExpandedDepths: expandedDepths);
+        MapLimit: Math.Clamp((int)(Map.ActualWidth * Map.ActualHeight / 64), 6000, 12000), ExpandedDepths: expandedDepths,
+        Baseline: growth ? baseline : null);
     private async Task UpdateViewAsync()
     {
         if (result is null || closing) return;
@@ -179,18 +192,14 @@ public partial class MainWindow : Window
             var next = await Task.Run(() => ViewQuery.Build(store, root, options, token), token);
             if (closing || version != viewVersion || token.IsCancellationRequested) return;
             view = next;
+            displayedStore = store;
             FileList.ItemsSource = next.Rows.Select(x => new Row(x)).ToArray();
-            Map.SetItems(next.Map, HashCode.Combine(store, root, options.Search, options.Category, options.MinimumBytes, options.LargestFiles, options.MapDepth, expansions));
-            ExportButton.IsEnabled = next.Rows.Count > 0;
-            ListCaption.Text = next.MatchCount > next.Rows.Count ? $"{next.MatchCount:N0} 项 · 显示最大的 {next.Rows.Count:N0} 项" : $"{next.MatchCount:N0} 项 · {DisplayFormat.Size(next.MatchBytes)}";
-            MapCaption.Text = next.Filtered ? "筛选结果" : "";
+            Map.SetItems(next.Map, HashCode.Combine(store, root, options.Search, options.Category, options.MinimumBytes, options.LargestFiles, options.MapDepth, HashCode.Combine(expansions, options.Baseline)));
+            ExportButton.IsEnabled = next.Rows.Count > 0 || exportControl is not null;
+            ShowMetricCaption(store, next);
             UpButton.IsEnabled = current > 0;
-            PathBox.Text = store.FullPath(current);
-            MapRootName.Text = $"{store.FullPath(current)}  ·  {DisplayFormat.Size(store[current].Bytes)}";
             if (!taskMode) Title = "SpaceLens";
             WelcomePanel.Visibility = next.Map.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyHeading.Text = next.MatchCount > 0 ? "零字节项目" : "无结果";
-            EmptyText.Text = "";
             if (selected >= 0) Map.Select(selected);
         }
         catch (OperationCanceledException) { }
@@ -200,7 +209,7 @@ public partial class MainWindow : Window
         => NavigateTo(id, true);
     private void NavigateTo(int id, bool remember)
     {
-        if (result is null || !result.Store.IsActive(id) || !result.Store[id].IsDirectory) return;
+        if (!CurrentDisplay || result is null || !result.Store.IsActive(id) || !result.Store[id].IsDirectory) return;
         if (remember && id != current) { backHistory.Push(current); forwardHistory.Clear(); }
         BackButton.IsEnabled = backHistory.Count > 0; ForwardButton.IsEnabled = forwardHistory.Count > 0;
         ResetExpansions();
@@ -215,7 +224,7 @@ public partial class MainWindow : Window
     private void ExpandNode(int id, int depth)
     {
         if (result is null && scanControl is null) return;
-        if (result is not null && (!result.Store.IsActive(id) || !result.Store[id].IsDirectory)) return;
+        if (result is not null && (!CurrentDisplay || !result.Store.IsActive(id) || !result.Store[id].IsDirectory)) return;
         expansionVersion++;
         expandedDepths = new Dictionary<int, DirectoryDetail>(expandedDepths) { [id] = new(depth, expansionVersion) };
         RefreshPreviewSettings();
@@ -227,23 +236,27 @@ public partial class MainWindow : Window
     }
     private void ShowContextMenu(int id, FrameworkElement target)
     {
-        if (result is null || !result.Store.IsActive(id)) return;
+        if (!CurrentDisplay || result is null || !result.Store.IsActive(id)) return;
         SelectNode(id);
         var menu = new ContextMenu();
-        if (result?.Store[id].IsDirectory == true) { var enter = new MenuItem { Header = "进入文件夹" }; enter.Click += (_, _) => Navigate(id); menu.Items.Add(enter); }
-        var reveal = new MenuItem { Header = "在资源管理器中定位" }; reveal.Click += (_, _) => Reveal(); menu.Items.Add(reveal);
-        var copy = new MenuItem { Header = "复制完整路径" }; copy.Click += (_, _) => CopyPath(); menu.Items.Add(copy);
+        var store = result.Store;
+        string path = store.FullPath(id);
+        if (store[id].IsDirectory)
+            menu.Items.Add(Option("进入文件夹", () => { if (result?.Store == store) Navigate(id); }));
+        else
+            menu.Items.Add(Option("查看占用此文件的进程…", async () => await ShowUsersAsync(path)));
+        menu.Items.Add(Option("在资源管理器中定位", () => Reveal(path)));
+        menu.Items.Add(Option("复制完整路径", () => CopyPath(path)));
+        menu.Items.Add(Option("属性", () => ShowProperties(path)));
         AddDeletionItems(menu, id);
         menu.PlacementTarget = target; menu.IsOpen = true;
     }
-    private void Reveal()
+    private void Reveal(string path)
     {
-        if (result is null || selected < 0) return;
-        var path = result.Store.FullPath(selected);
         try { Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true }); }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception) { Notify("无法打开资源管理器：" + ex.Message); }
     }
-    private void CopyPath() { if (result is null || selected < 0) return; try { Clipboard.SetText(result.Store.FullPath(selected)); Notify("已复制完整路径。"); } catch (System.Runtime.InteropServices.COMException) { Notify("剪贴板正忙，请稍后重试。"); } }
+    private void CopyPath(string path) { try { Clipboard.SetText(path); Notify("已复制完整路径。"); } catch (System.Runtime.InteropServices.COMException) { Notify("剪贴板正忙，请稍后重试。"); } }
     public void Notify(string message)
     {
         if (closing) return;
@@ -272,12 +285,22 @@ public partial class MainWindow : Window
     private void ListDoubleClick(object sender, MouseButtonEventArgs e) { if (FileList.SelectedItem is Row row && FindRow(e.OriginalSource as DependencyObject) is not null) Navigate(row.Id); }
     private void ListRightClick(object sender, MouseButtonEventArgs e) { if (FindRow(e.OriginalSource as DependencyObject)?.Item is Row row) { FileList.SelectedItem = row; ShowContextMenu(row.Id, FileList); e.Handled = true; } }
     private static DataGridRow? FindRow(DependencyObject? element) { while (element is not null and not DataGridRow) element = VisualTreeHelper.GetParent(element); return element as DataGridRow; }
-    private async void ExportClick(object sender, RoutedEventArgs e)
+    private void ExportClick(object sender, RoutedEventArgs e)
     {
-        if (result is null || view is null) return;
+        if (exportControl is not null) { exportControl.Cancel(); return; }
+        if (view is null || !CurrentDisplay || result is null) return;
+        if (view.MatchCount <= view.Rows.Count) { _ = ExportRowsAsync(); return; }
+        var menu = new ContextMenu { PlacementTarget = ExportButton };
+        menu.Items.Add(Option($"导出已显示的 {view.Rows.Count:N0} 项…", async () => await ExportRowsAsync()));
+        menu.Items.Add(Option($"导出全部 {view.MatchCount:N0} 项…", async () => await ExportAllAsync()));
+        menu.IsOpen = true;
+    }
+    private async Task ExportRowsAsync()
+    {
+        if (!CurrentDisplay || result is null || view is null) return;
+        var store = result.Store; var rows = view.Rows;
         var dialog = new SaveFileDialog { Title = "导出当前显示的列表（最多 2000 项）", Filter = "CSV 报告|*.csv", FileName = "SpaceLens-" + DateTime.Now.ToString("yyyyMMdd-HHmm") + ".csv" };
         if (dialog.ShowDialog(this) != true) return;
-        var store = result.Store; var rows = view.Rows;
         try { await Task.Run(() => ViewQuery.ExportCsv(dialog.FileName, store, rows)); Notify($"已导出 {rows.Count:N0} 项到 {dialog.FileName}"); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Notify("导出失败：" + ex.Message); }
     }
@@ -293,6 +316,8 @@ public partial class MainWindow : Window
         F8　显示 / 隐藏列表
         Alt+← / Alt+→　后退 / 前进
         Alt+↑ / Alt+Home　返回全部进程
+        按住空格　暂时固定画面
+        搜索　pid:1234　mem:>1GB　cpu:>10%
 
         内存优化与下载功能参考了龙腾猫跃的 PCL2 启动器中的相关模块。
         """ : """
@@ -303,6 +328,7 @@ public partial class MainWindow : Window
         Alt+← / Alt+→　后退 / 前进
         Alt+↑　上一级
         Alt+Home　根目录
+        搜索　*.zip >500MB　path:Downloads　age:>180d　-cache
         """);
     private void ShowText(string title, string text)
     {
@@ -340,7 +366,8 @@ public partial class MainWindow : Window
             {
                 StartLive(lastRoot);
                 // Reconcile the interval when monitoring was disabled before accepting new notifications.
-                if (result is not null) { liveChanges?.RequestReconcile(); await UpdateLiveAsync(true); }
+                liveChanges?.RequestReconcile();
+                await UpdateLiveAsync(true);
             }
         }; menu.Items.Add(live);
     }
@@ -353,6 +380,7 @@ public partial class MainWindow : Window
         else if (e.Key == Key.F8) { SetListVisible(!listVisible); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Alt && e.SystemKey == Key.Left) { BackClick(this, new RoutedEventArgs()); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Alt && e.SystemKey == Key.Right) { ForwardClick(this, new RoutedEventArgs()); e.Handled = true; }
+        else if (e.Key == Key.Escape && exportControl is not null) { exportControl.Cancel(); e.Handled = true; }
         else if (e.Key == Key.Escape && scanControl is not null) { CancelClick(this, new RoutedEventArgs()); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Alt && e.SystemKey == Key.Up) { UpClick(this, new RoutedEventArgs()); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Alt && e.SystemKey == Key.Home) { RootClick(this, new RoutedEventArgs()); e.Handled = true; }
@@ -364,8 +392,10 @@ public partial class MainWindow : Window
     private static string ComboText(ComboBox box) => (box.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
     private sealed class Row(ViewItem item)
     {
-        public int Id => item.Id; public string Name => item.Name; public string RelativePath => item.RelativePath;
-        public string Size => DisplayFormat.Size(item.Bytes); public string Icon => item.Directory ? "\uE8B7" : "\uE8A5";
+        public int Id => item.Id; public string Name => item.Name; public string RelativePath => item.RelativePath
+            + (item.CurrentBytes is long currentBytes ? $"\n当前 {DisplayFormat.Size(currentBytes)}  ·  增长 +{DisplayFormat.Size(item.Bytes)}" : "")
+            + (item.ModifiedTicks > 0 ? $"\n修改于 {new DateTime(item.ModifiedTicks, DateTimeKind.Utc).ToLocalTime():yyyy-MM-dd HH:mm:ss}" : "");
+        public string Size => (item.CurrentBytes is null ? "" : "+") + DisplayFormat.Size(item.Bytes); public string Icon => item.Directory ? "\uE8B7" : "\uE8A5";
         public bool IsDirectory => item.Directory;
     }
 }

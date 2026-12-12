@@ -43,7 +43,8 @@ public partial class App : Application
         bool taskVerify = e.Args.Length > 1 && e.Args[0] == "--verify-tasks";
         bool startupVerify = e.Args.Length > 1 && e.Args[0] == "--verify-startup";
         bool deletionVerify = e.Args.Length > 1 && e.Args[0] == "--verify-deletion";
-        bool verification = verify || renderVerify || menuVerify || interactionVerify || inputVerify || taskVerify || startupVerify || deletionVerify;
+        bool growthVerify = e.Args.Length > 1 && e.Args[0] == "--verify-growth";
+        bool verification = verify || renderVerify || menuVerify || interactionVerify || inputVerify || taskVerify || startupVerify || deletionVerify || growthVerify;
         string? appearancePath = !verification ? AppearancePreferences.DefaultPath
             : menuVerify || startupVerify ? Path.Combine(e.Args[1], "appearance.json") : null;
         ThemeManager.Initialize(appearancePath);
@@ -68,6 +69,7 @@ public partial class App : Application
             main.Loaded += async (_, _) => await main.VerifyStartupAsync(e.Args[1]);
         }
         if (deletionVerify) main.Loaded += async (_, _) => await main.VerifyDeletionAsync(e.Args[1]);
+        if (growthVerify) main.Loaded += async (_, _) => await main.VerifyGrowthAsync(e.Args[1]);
         if (Updates is not null)
         {
             main.ContentRendered += CheckAfterFirstFrame;

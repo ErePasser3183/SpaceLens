@@ -7,9 +7,9 @@ public sealed class UpdateService
     private readonly UpdateSettings settings;
     private readonly object gate = new();
     private CancellationTokenSource? operation;
-    private bool busy, closing, applyPending;
+    private bool busy, closing;
     private bool startupChecked;
-    private string? downloadingVersion;
+    private string? downloadingVersion, readyVersion;
     private int generation;
     public string Status { get; private set; } = "尚未检查更新";
     public bool Automatic => settings.Automatic;
@@ -52,7 +52,7 @@ public sealed class UpdateService
         {
             generation++;
             operation?.Cancel();
-            if (!enabled) applyPending = false;
+            if (!enabled) readyVersion = null;
         }
         SetStatus(enabled ? "自动更新已开启" : "自动更新已关闭");
     }
@@ -67,8 +67,17 @@ public sealed class UpdateService
             busy = true; version = generation;
             operation = cancellation = new CancellationTokenSource();
         }
+        bool writingPackage = false;
         try
         {
+            // A metadata refresh leaves a verified package usable, even on the first
+            // check of a session that was interrupted after the preceding download.
+            string? existing = updater.PendingVersion;
+            lock (gate)
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+                readyVersion = existing;
+            }
             SetStatus("正在检查更新…");
             string? next = await updater.CheckAsync(cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
@@ -77,21 +86,32 @@ public sealed class UpdateService
                 Ready(pending, version);
                 return;
             }
+            lock (gate)
+            {
+                cancellation.Token.ThrowIfCancellationRequested();
+                // Disarm the previous version before Velopack starts modifying packages.
+                readyVersion = null;
+                downloadingVersion = next;
+                writingPackage = next is not null;
+            }
             if (next is null) { SetStatus("已是最新版本"); return; }
-            lock (gate) downloadingVersion = next;
             SetStatus($"正在后台下载 {next}…");
             await updater.DownloadAsync(cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
-            if (updater.PendingVersion is not { } downloaded) throw new IOException("更新包未就绪。");
-            Ready(downloaded, version);
+            if (updater.PendingVersion != next) throw new IOException("更新包未就绪。");
+            Ready(next, version);
         }
-        catch (OperationCanceledException) { SetStatus(Automatic ? "下载进度已保留，下次继续" : "自动更新已关闭，下载进度已保留"); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { /* Exit or a setting change owns the status. */ }
         catch (Exception ex)
         {
             // Update failures never interrupt scanning or process monitoring.
             System.Diagnostics.Debug.WriteLine(ex);
-            if (updater.PendingVersion is { } pending) Ready(pending, version);
-            else SetStatus("更新暂不可用，已保存的进度将在重试时继续");
+            if (cancellation.IsCancellationRequested) return;
+            if (!writingPackage && readyVersion is { } pending) Ready(pending, version);
+            else if (!writingPackage) SetStatus("检查更新失败，请稍后重试");
+            else if (ex is InvalidDataException or Velopack.Exceptions.ChecksumFailedException)
+                SetStatus("更新包校验失败，未安装，请稍后重试");
+            else SetStatus("更新下载失败，请稍后重试");
         }
         finally
         {
@@ -106,23 +126,24 @@ public sealed class UpdateService
         lock (gate)
         {
             if (closing || generation != expectedGeneration) return;
-            applyPending = true;
+            readyVersion = version;
+            downloadingVersion = null;
         }
         SetStatus($"{version} 已下载，关闭后更新");
     }
 
     public void PrepareForExit()
     {
-        bool apply;
+        string? apply;
         lock (gate)
         {
             if (closing) return;
             closing = true; generation++;
+            apply = readyVersion;
             operation?.Cancel();
-            apply = applyPending && !busy;
         }
-        if (!apply) return;
-        try { updater.ApplyOnExit(); }
+        if (apply is null) return;
+        try { if (updater.PendingVersion == apply) updater.ApplyOnExit(); }
         catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); } // Keep the existing app usable.
     }
 
