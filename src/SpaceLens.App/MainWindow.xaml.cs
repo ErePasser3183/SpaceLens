@@ -18,7 +18,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(240) };
     private readonly DispatcherTimer memoryTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private int current, selected = -1, viewVersion;
-    private bool ready, largest, closing, starting;
+    private bool ready, largest, closing, starting, updatingFileRows;
     private string? lastRoot;
     private ViewResult? view;
     private readonly string? initialPath;
@@ -193,14 +193,21 @@ public partial class MainWindow : Window
             if (closing || version != viewVersion || token.IsCancellationRequested) return;
             view = next;
             displayedStore = store;
-            FileList.ItemsSource = next.Rows.Select(x => new Row(x)).ToArray();
+            var rows = next.Rows.Select(x => new Row(x)).ToArray();
+            updatingFileRows = true;
+            try
+            {
+                FileList.ItemsSource = rows;
+                FileList.SelectedItem = selected < 0 ? null : Array.Find(rows, row => row.Id == selected);
+            }
+            finally { updatingFileRows = false; }
             Map.SetItems(next.Map, HashCode.Combine(store, root, options.Search, options.Category, options.MinimumBytes, options.LargestFiles, options.MapDepth, HashCode.Combine(expansions, options.Baseline)));
             ExportButton.IsEnabled = next.Rows.Count > 0 || exportControl is not null;
             ShowMetricCaption(store, next);
             UpButton.IsEnabled = current > 0;
             if (!taskMode) Title = "SpaceLens";
             WelcomePanel.Visibility = next.Map.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            if (selected >= 0) Map.Select(selected);
+            Map.Select(selected);
         }
         catch (OperationCanceledException) { }
         finally { if (viewCancellation == cancellation) viewCancellation = null; cancellation.Dispose(); }
@@ -218,8 +225,11 @@ public partial class MainWindow : Window
     }
     private void SelectNode(int id)
     {
-        if (result is null || !result.Store.IsActive(id)) return;
-        selected = id; Map.Select(id);
+        if (!CurrentDisplay || result is null || !result.Store.IsActive(id)) return;
+        selected = id;
+        Map.Select(id);
+        if ((FileList.SelectedItem as Row)?.Id != id)
+            FileList.SelectedItem = FileList.Items.OfType<Row>().FirstOrDefault(row => row.Id == id);
     }
     private void ExpandNode(int id, int depth)
     {
@@ -281,7 +291,7 @@ public partial class MainWindow : Window
     private void SearchChanged(object sender, TextChangedEventArgs e) { if (!ready) return; searchTimer.Stop(); searchTimer.Start(); }
     private void FilterChanged(object sender, SelectionChangedEventArgs e) { if (ready) _ = UpdateViewAsync(); }
     private void LargestClick(object sender, RoutedEventArgs e) { largest = !largest; LargestButton.Content = largest ? "目录视图" : "大文件"; if (largest) SetListVisible(true); _ = UpdateViewAsync(); }
-    private void ListSelectionChanged(object sender, SelectionChangedEventArgs e) { if (FileList.SelectedItem is Row row) SelectNode(row.Id); }
+    private void ListSelectionChanged(object sender, SelectionChangedEventArgs e) { if (!updatingFileRows && FileList.SelectedItem is Row row) SelectNode(row.Id); }
     private void ListDoubleClick(object sender, MouseButtonEventArgs e) { if (FileList.SelectedItem is Row row && FindRow(e.OriginalSource as DependencyObject) is not null) Navigate(row.Id); }
     private void ListRightClick(object sender, MouseButtonEventArgs e) { if (FindRow(e.OriginalSource as DependencyObject)?.Item is Row row) { FileList.SelectedItem = row; ShowContextMenu(row.Id, FileList); e.Handled = true; } }
     private static DataGridRow? FindRow(DependencyObject? element) { while (element is not null and not DataGridRow) element = VisualTreeHelper.GetParent(element); return element as DataGridRow; }

@@ -12,7 +12,7 @@ namespace SpaceLens.App;
 public sealed class TreemapView : FrameworkElement
 {
     private readonly DrawingVisual drawing = new(), overlay = new();
-    private readonly List<(Rect Rect, MapItem Item)> hitTargets = [];
+    private List<(Rect Rect, MapItem Item)> hitTargets = [];
     private IReadOnlyList<MapItem> items = [];
     private int hover = -2, selected = -2;
     private bool dark;
@@ -63,7 +63,7 @@ public sealed class TreemapView : FrameworkElement
         hoverTip.PlacementTarget = this;
         hoverTimer.Tick += (_, _) => ShowHoverTip();
         Unloaded += (_, _) => ClearHover();
-        IsVisibleChanged += (_, _) => { if (!IsVisible) ClearHover(); };
+        IsVisibleChanged += (_, _) => { if (!IsVisible) { ClearHover(); DrawOverlay(); } };
         SizeChanged += (_, _) => Redraw();
         MouseMove += (_, e) => UpdateHover(e.GetPosition(this));
         MouseLeave += (_, _) => { ClearHover(); DrawOverlay(); };
@@ -80,11 +80,15 @@ public sealed class TreemapView : FrameworkElement
         hoverPoint = point;
         int id = Hit(point)?.Item.Id ?? -2;
         if (id == hover) return;
+        SetHover(id);
+        DrawOverlay();
+    }
+    private void SetHover(int id)
+    {
         ClearHover();
         hover = id;
         Cursor = id >= 0 ? Cursors.Hand : Cursors.Arrow;
         if (id >= 0) hoverTimer.Start();
-        DrawOverlay();
     }
     internal void ShowHoverTip()
     {
@@ -124,8 +128,18 @@ public sealed class TreemapView : FrameworkElement
     {
         int comparisonBudget = 2048;
         if (contextKey == context && SameVisibleData(items, value, Math.Max(ActualWidth, ActualHeight), ref comparisonBudget)) { SkippedUnchangedFrames++; return; }
-        if (contextKey != context || value.Count == 0) { contextKey = context; renderEpoch++; }
-        ClearHover(); items = value; selected = -2; hitTargets.Clear(); DrawOverlay();
+        // Keep the visible drawing, hit boxes and outlines together until its replacement is ready.
+        // A different view can reuse the same IDs for unrelated items.
+        if (contextKey != context || value.Count == 0)
+        {
+            contextKey = context;
+            renderEpoch++;
+            ClearHover();
+            selected = -2;
+            hitTargets.Clear();
+            DrawOverlay();
+        }
+        items = value;
         if (value.Count == 0) { using var dc = drawing.RenderOpen(); }
         Redraw();
     }
@@ -146,7 +160,12 @@ public sealed class TreemapView : FrameworkElement
         }
         return true;
     }
-    public void Select(int id) { selected = id; DrawOverlay(); }
+    public void Select(int id)
+    {
+        if (selected == id) return;
+        selected = id;
+        DrawOverlay();
+    }
     private (Rect Rect, MapItem Item)? Hit(Point p)
     {
         for (int i = hitTargets.Count - 1; i >= 0; i--) if (hitTargets[i].Rect.Contains(p)) return hitTargets[i];
@@ -177,10 +196,16 @@ public sealed class TreemapView : FrameworkElement
                 // Discarding every superseded frame can starve the display during a fast scan.
                 if (epoch != renderEpoch || size != RenderSize || isDark != dark || hide != HideTinyTiles) continue;
                 using (var dc = drawing.RenderOpen()) dc.DrawDrawing(frame.Drawing);
-                hitTargets.Clear(); hitTargets.AddRange(frame.Hits);
+                hitTargets = frame.Hits;
                 HiddenTileCount = frame.Hidden; LabelledTileCount = frame.Labelled; UnlabelledTileCount = frame.Unlabelled;
                 ExpandedDirectories = frame.Expanded;
                 LastRenderMilliseconds = frame.Elapsed; RenderedFrames++;
+                if (hover >= 0)
+                {
+                    int underPointer = Hit(hoverPoint)?.Item.Id ?? -2;
+                    if (underPointer != hover) SetHover(underPointer);
+                    else if (hoverTip.IsOpen) ShowHoverTip();
+                }
                 DrawOverlay();
             }
         }

@@ -92,8 +92,13 @@ public partial class MainWindow
                 int id = store.FindPath(item.Path);
                 if (Navigable(id)) restored[id] = item.Value;
             }
-            expandedDepths = restored;
-            expansionVersion++; RefreshPreviewSettings();
+            if (restored.Count != expandedDepths.Count ||
+                restored.Any(pair => !expandedDepths.TryGetValue(pair.Key, out var old) || old != pair.Value))
+            {
+                expandedDepths = restored;
+                expansionVersion++;
+                RefreshPreviewSettings();
+            }
         }
         current = 0;
         while (true)

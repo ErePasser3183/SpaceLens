@@ -52,7 +52,7 @@ Windows x64、.NET 9 SDK。SDK 版本见 `global.json`。
 `build.ps1` 生成开发用单文件程序；正式更新包使用：
 
 ```powershell
-./package.ps1 -Version 1.1.6
+./package.ps1 -Version 1.1.7
 ```
 
 产物位于 `dist/Releases/`。推送 `v主版本.次版本.修订号` 标签后，GitHub Actions 会测试、打包并发布新版本。正式包必须保留同一应用 ID 和更新通道。

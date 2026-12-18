@@ -21,7 +21,7 @@ public partial class TaskManagerView : UserControl
     private ProcessSampler sampler = new();
     private ProcessSnapshot? snapshot;
     private ProcessTree? tree;
-    private bool ready, active, busy, listVisible;
+    private bool ready, active, busy, listVisible, updatingRows;
     private int generation, context, depth = 1, selected = -1;
     private string? group;
     private readonly HashSet<string> expanded = new(StringComparer.OrdinalIgnoreCase);
@@ -44,7 +44,13 @@ public partial class TaskManagerView : UserControl
         holdGuard.Tick += VerifyHeldKey;
         TaskMap.PreviewMouseDown += (_, _) => TaskMap.Focus();
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); context++; Present(); };
-        TaskMap.Selected += id => { selected = id; TaskMap.Select(id); };
+        TaskMap.Selected += id =>
+        {
+            if (tree?.Nodes.GetValueOrDefault(id) is not { } node) return;
+            selected = id;
+            TaskMap.Select(id);
+            TaskList.SelectedItem = node.IsGroup ? null : node;
+        };
         TaskMap.Entered += id => { if (tree?.Nodes.GetValueOrDefault(id) is { IsGroup: true } node) Navigate(node.Group); };
         TaskMap.ExpandRequested += (id, detail) =>
         {
@@ -99,6 +105,7 @@ public partial class TaskManagerView : UserControl
     private void Present()
     {
         if (!ready || snapshot is null || heldWindow is not null) return;
+        var previous = tree?.Nodes.GetValueOrDefault(selected)?.Process;
         tree = builder.Build(snapshot, Metric, TaskSearch.Text.Trim(), group, depth, expanded, collapsed, history, GrowthMinutes, gpuData);
         TaskMap.SetItems(tree.Map, HashCode.Combine(context, Metric, group, depth));
         if (pendingFocus is int focus && tree.Nodes.ContainsKey(focus))
@@ -106,9 +113,18 @@ public partial class TaskManagerView : UserControl
             selected = focus;
             pendingFocus = null;
         }
-        if (tree.Nodes.ContainsKey(selected)) TaskMap.Select(selected); else selected = -1;
-        TaskList.ItemsSource = tree.Rows;
-        TaskList.SelectedItem = tree.Rows.FirstOrDefault(p => p.Id == selected);
+        var selection = tree.Nodes.GetValueOrDefault(selected);
+        if (previous?.Pid == selected && previous.StartTicks != selection?.Process?.StartTicks)
+            selection = null;
+        selected = selection?.Id ?? -1;
+        TaskMap.Select(selected);
+        updatingRows = true;
+        try
+        {
+            TaskList.ItemsSource = tree.Rows;
+            TaskList.SelectedItem = selection is { IsGroup: false } ? selection : null;
+        }
+        finally { updatingRows = false; }
         TaskLocation.Text = group is null ? "本机进程" : "本机进程  ›  " + group;
         TaskUp.IsEnabled = group is not null;
         TaskBack.IsEnabled = back.Count > 0; TaskForward.IsEnabled = forward.Count > 0;
@@ -197,7 +213,12 @@ public partial class TaskManagerView : UserControl
         if (startingGpu) _ = RefreshAsync();
     }
     private double DefaultListWidth => Metric switch { ProcessMetric.Growth => 625, ProcessMetric.Io => 480, _ => 440 };
-    private void SelectionChanged(object sender, SelectionChangedEventArgs e) { if (TaskList.SelectedItem is ProcessNode node) { selected = node.Id; TaskMap.Select(selected); } }
+    private void SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (updatingRows || TaskList.SelectedItem is not ProcessNode node) return;
+        selected = node.Id;
+        TaskMap.Select(selected);
+    }
     private void ListRightClick(object sender, MouseButtonEventArgs e)
     {
         DependencyObject? source = e.OriginalSource as DependencyObject;

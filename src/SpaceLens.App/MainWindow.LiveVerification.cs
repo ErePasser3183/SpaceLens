@@ -22,12 +22,17 @@ public partial class MainWindow
             File.WriteAllBytes(Path.Combine(fixture, "keep", "new.bin"), new byte[300]);
             await Until(() => result!.Store[0].Bytes == 400 && view!.Rows.Any(row => row.Name == "new.bin"));
             check(current == folder && SearchBox.Text == "new", "live addition updates filtered view without resetting navigation");
+            FileList.SelectedIndex = 0;
+            int selectedFile = selected;
             File.WriteAllBytes(Path.Combine(fixture, "keep", "new.bin"), new byte[900]);
             await Until(() => view!.Rows.Any(row => row.Name == "new.bin" && row.Bytes == 900));
             check(SizeMetric.Text == DisplayFormat.Size(1000), "live resize updates status and displayed rows");
+            check(selectedFile >= 0 && selected == selectedFile && FileList.SelectedItem is Row row && row.Id == selectedFile,
+                "disk selection stays on the same file after live resize");
             File.Move(Path.Combine(fixture, "keep", "new.bin"), Path.Combine(fixture, "keep", "new-name.bin"));
             await Until(() => view!.Rows.Any(row => row.Name == "new-name.bin") && view.Rows.All(row => row.Name != "new.bin"));
             check(result!.Store[0].Files == 2, "live rename updates labels without duplicating files");
+            check(selected == -1 && FileList.SelectedItem is null, "removed path does not leave an old list selection");
             Directory.Delete(Path.Combine(fixture, "keep"), true);
             await Until(() => current == 0 && result!.Store[0].Files == 0 && view!.Rows.Count == 0);
             check(result!.Store[0].Bytes == 0, "deleted current folder returns safely to surviving ancestor");

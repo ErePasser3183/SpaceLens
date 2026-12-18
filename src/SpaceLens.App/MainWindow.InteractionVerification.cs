@@ -9,6 +9,71 @@ namespace SpaceLens.App;
 
 public partial class MainWindow
 {
+    private async Task VerifyLiveSelectionAsync(Action<bool, string> check)
+    {
+        // Use the window's loaded control so WPF can keep its tooltip open across dispatcher turns.
+        var map = Map;
+        map.Describe = null;
+        map.Width = 600;
+        map.Height = 300;
+        UpdateLayout();
+        MapItem[] Tiles(long bytes) => [new(1, "A", bytes, false, "其他"), new(2, "B", 400, false, "其他")];
+        // Inspect the actual overlay before yielding to the dispatcher as well as after the frame arrives.
+        var overlay = (DrawingVisual)VisualTreeHelper.GetChild(map, 1);
+        bool Outlined(int id, double thickness = 2)
+        {
+            var outlines = overlay.Drawing?.Children.OfType<GeometryDrawing>().Where(x => x.Pen?.Thickness == thickness).ToArray() ?? [];
+            return outlines.Length == 1 && outlines[0].Geometry.Bounds == map.BoundsFor(id);
+        }
+        map.SetItems(Tiles(800), 42);
+        await map.WaitForRenderAsync();
+        map.Select(1);
+        map.Select(2);
+        check(Outlined(2), "the second click replaces the first outline");
+        var before = map.BoundsFor(2);
+        map.SetItems(Tiles(600), 42);
+        map.Select(2);
+        check(Outlined(2), "live redraw keeps the latest selection on the still-visible frame");
+        await map.WaitForRenderAsync();
+        check(before != map.BoundsFor(2) && Outlined(2), "selection moves together with the new tile");
+        map.SetItems(Tiles(500), 42);
+        map.Select(1);
+        check(Outlined(1), "selection can change while the next frame is being drawn");
+        await map.WaitForRenderAsync();
+        check(Outlined(1), "completed frame cannot restore an earlier selection");
+        bool steady = true;
+        for (int i = 0; i < 20; i++)
+        {
+            map.SetItems(Tiles(i % 2 == 0 ? 700 : 500), 42);
+            steady &= Outlined(1);
+            if (i % 4 == 3) await map.WaitForRenderAsync();
+            steady &= Outlined(1);
+        }
+        check(steady, "rapid live updates keep exactly one outline aligned with the visible tile");
+        map.Select(-1);
+        map.UpdateHover(new Point(300, 150));
+        map.ShowHoverTip();
+        check(Outlined(1, 1) && map.HoverState.Open, "hover starts at the current pointer");
+        var oldContent = map.HoverState.Content;
+        map.SetItems(Tiles(550), 42);
+        await map.WaitForRenderAsync();
+        check(Outlined(1, 1), "same hover target keeps its outline");
+        check(map.HoverState.Open, "same hover target keeps the tooltip open");
+        check(!Equals(oldContent, map.HoverState.Content), "same hover target refreshes its content");
+        map.SetItems(Tiles(200), 42);
+        await map.WaitForRenderAsync();
+        check(Outlined(2, 1) && !map.HoverState.Open, "stationary pointer follows changed layout without keeping an old tooltip");
+        map.Select(2);
+        map.SetItems(Tiles(650), 42);
+        map.SetItems(Tiles(800), 43);
+        await map.WaitForRenderAsync();
+        check(overlay.Drawing is null or { Children.Count: 0 }, "another view does not inherit outlines for reused IDs");
+        map.Select(1);
+        map.SetItems([], 43);
+        check(overlay.Drawing is null or { Children.Count: 0 } && !map.HoverState.Open, "clearing the map immediately removes all outlines");
+        await map.WaitForRenderAsync();
+    }
+
     internal async Task VerifyInteractionsAsync(string directory)
     {
         Directory.CreateDirectory(directory);
@@ -96,6 +161,7 @@ public partial class MainWindow
             Map.UpdateHover(p); Map.ShowHoverTip();
             Map.SetItems([]);
             Check(!Map.HoverState.Open, "replacing or clearing the view closes stale tooltips");
+            await VerifyLiveSelectionAsync(Check);
             File.WriteAllText(Path.Combine(directory, "interaction-passed.json"), JsonSerializer.Serialize(checks, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex) { File.WriteAllText(Path.Combine(directory, "interaction-failure.txt"), ex.ToString()); }
