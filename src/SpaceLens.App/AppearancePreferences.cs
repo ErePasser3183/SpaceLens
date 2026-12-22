@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -15,9 +16,19 @@ internal sealed record AppearancePreferences(AppStyle Style = AppStyle.Monochrom
 
     internal static AppearancePreferences Load(string? path)
     {
-        if (path is null) return new();
-        try { return JsonSerializer.Deserialize<AppearancePreferences>(File.ReadAllText(path), JsonOptions) ?? new(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return new(); }
+        if (path is not null)
+        {
+            try
+            {
+                if (JsonSerializer.Deserialize<AppearancePreferences>(File.ReadAllText(path), JsonOptions) is { } saved)
+                    return saved;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+        }
+        // An optional standalone build can start in the style embedded into its EXE.
+        string? initial = typeof(App).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(item => item.Key == "InitialStyle")?.Value;
+        return Enum.TryParse<AppStyle>(initial, out var style) ? new(style) : new();
     }
 
     internal void Save(string path)

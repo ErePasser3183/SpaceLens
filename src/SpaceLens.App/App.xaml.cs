@@ -56,9 +56,14 @@ public partial class App : Application
         }
         var main = new MainWindow(verification ? null : e.Args.FirstOrDefault(x => !x.StartsWith("--")));
         MainWindow = main;
+        if (!verification) ShellIcons.ForCurrentUser().Attach(main);
         if (verify) main.Loaded += async (_, _) => await main.VerifyUiAsync(e.Args[1]);
         if (renderVerify) main.Loaded += async (_, _) => await main.VerifyRenderAsync(e.Args[1]);
-        if (menuVerify) main.Loaded += async (_, _) => await main.VerifyMenusAsync(e.Args[1]);
+        if (menuVerify)
+        {
+            var shell = new ShellIconVerification(main, e.Args[1]);
+            main.Loaded += async (_, _) => await main.VerifyMenusAsync(e.Args[1], shell);
+        }
         if (interactionVerify) main.Loaded += async (_, _) => await main.VerifyInteractionsAsync(e.Args[1]);
         if (inputVerify) main.Loaded += async (_, _) => await main.VerifyInputAsync(e.Args[1]);
         if (taskVerify) main.Loaded += async (_, _) => await main.VerifyTasksAsync(e.Args[1]);

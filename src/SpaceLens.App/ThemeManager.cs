@@ -75,12 +75,7 @@ public static class ThemeManager
 
         if (applied?.Style != next.Style)
         {
-            string file = next.Style switch
-            {
-                AppStyle.Blue => "SpaceLens.Blue.ico",
-                AppStyle.Violet => "SpaceLens.Violet.ico",
-                _ => "SpaceLens.ico"
-            };
+            string file = IconName(next.Style);
             var icon = BitmapFrame.Create(AssetUri("Assets/" + file), BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
             icon.Freeze();
             resources["AppIcon"] = icon;
@@ -107,7 +102,13 @@ public static class ThemeManager
         if (new WindowInteropHelper(window).Handle != 0) Setup();
         else window.SourceInitialized += (_, _) => Setup();
     }
-    private static Uri AssetUri(string path) => new("pack://application:,,,/" + path);
+    internal static string IconName(AppStyle style) => style switch
+    {
+        AppStyle.Blue => "SpaceLens.Blue.ico",
+        AppStyle.Violet => "SpaceLens.Violet.ico",
+        _ => "SpaceLens.ico"
+    };
+    internal static Uri AssetUri(string path) => new("pack://application:,,,/" + path);
     private static void ApplyTitleBar(Window window)
     {
         nint handle = new WindowInteropHelper(window).Handle;

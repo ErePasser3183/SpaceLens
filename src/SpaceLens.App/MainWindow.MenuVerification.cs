@@ -9,7 +9,7 @@ namespace SpaceLens.App;
 
 public partial class MainWindow
 {
-    internal async Task VerifyMenusAsync(string directory)
+    internal async Task VerifyMenusAsync(string directory, ShellIconVerification shell)
     {
         Directory.CreateDirectory(directory);
         var menu = BuildSettingsMenu(SettingsButton);
@@ -94,7 +94,7 @@ public partial class MainWindow
                 using var stream = File.Create(Path.Combine(directory, name)); png.Save(stream);
             }
             if (failures.Count > 0) throw new InvalidOperationException(string.Join(Environment.NewLine, failures));
-            File.WriteAllText(Path.Combine(directory, "menu-passed.txt"), "Settings menus, all six style/theme combinations, window icon switching, saved appearance, help, list toggles and toolbar layout at 1440/1000 passed.");
+            File.WriteAllText(Path.Combine(directory, "menu-passed.txt"), "Settings menus, all six style/theme combinations, native icons, desktop/start/pinned shortcut fixtures, taskbar properties, saved appearance, help, list toggles and toolbar layout at 1440/1000 passed.");
         }
         catch (Exception ex) { File.WriteAllText(Path.Combine(directory, "menu-failure.txt"), ex.ToString()); }
         finally { menu.IsOpen = false; Close(); }
@@ -107,6 +107,7 @@ public partial class MainWindow
                 (AppStyle.Blue, "冷蓝", "#F4F6FA", "#141A24", "#2856D1"),
                 (AppStyle.Violet, "雾紫", "#F7F5FA", "#1A1721", "#66429F")
             };
+            await shell.VerifyAsync(ThemeManager.Style);
             var entries = settings.Items.OfType<MenuItem>().Where(item => presets.Any(p => Equals(p.Item2, item.Header))).ToArray();
             if (entries.Length != presets.Length) throw new InvalidOperationException("Task settings are missing appearance presets.");
             foreach (var (style, label, light, dark, iconColor) in presets)
@@ -116,6 +117,10 @@ public partial class MainWindow
                 entry.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 if (ThemeManager.Style != style || ThemeManager.Mode != previousMode || !entry.IsChecked || entries.Count(item => item.IsChecked) != 1)
                     failures.Add($"{label}: choosing a style changed the theme or did not select a single menu item");
+                await shell.VerifyAsync(style);
+                var color = (Color)ColorConverter.ConvertFromString(iconColor);
+                if (!HasIconColor(shell.ReadDesktopIcon(style.ToString()), color))
+                    failures.Add($"{label}: Windows returned a stale shortcut icon");
                 var firstIcon = Icon;
                 foreach (var (mode, themeLabel, expected) in new[] { (AppThemeMode.Light, "浅色", light), (AppThemeMode.Dark, "深色", dark) })
                 {
@@ -125,12 +130,20 @@ public partial class MainWindow
                     if (ThemeManager.Mode != mode || ThemeManager.Style != style || !themeItem.IsChecked || !entry.IsChecked ||
                         Background is not SolidColorBrush backdrop || backdrop.Color != (Color)ColorConverter.ConvertFromString(expected))
                         failures.Add($"{label}/{themeLabel}: the running window did not adopt both selections");
-                    if (!ReferenceEquals(firstIcon, Icon) || !HasIconColor(Icon, (Color)ColorConverter.ConvertFromString(iconColor)))
+                    if (!ReferenceEquals(firstIcon, Icon) || !HasIconColor(Icon, color))
                         failures.Add($"{label}/{themeLabel}: the window icon does not match the selected style");
+                    foreach (bool large in new[] { false, true })
+                        if (!HasIconColor(ShellIconVerification.NativeIcon(this, large), color))
+                            failures.Add($"{label}/{themeLabel}: native window icon mismatch (large={large})");
                     if (AppearancePreferences.Load(Path.Combine(directory, "appearance.json")) != new AppearancePreferences(style, mode))
                         failures.Add($"{label}/{themeLabel}: selections were not saved together");
                 }
             }
+            // A slow earlier shortcut update must never overwrite the last style.
+            ThemeManager.SetStyle(AppStyle.Blue);
+            ThemeManager.SetStyle(AppStyle.Monochrome);
+            ThemeManager.SetStyle(AppStyle.Violet);
+            await shell.VerifyAsync(AppStyle.Violet);
         }
 
         static bool HasIconColor(ImageSource? source, Color expected)
